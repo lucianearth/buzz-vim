@@ -24,6 +24,10 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
         collect()
         installPanicHook(path: live.appendingPathComponent("panic.txt").path)
         MXMetricManager.shared.add(self)
+        // A swipe away in the app switcher kills it from inactive, never
+        // background: that isn't a crash either.
+        NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification,
+                                               object: nil, queue: .main) { [weak self] _ in self?.background() }
         // The app only launches in the foreground; the first scene phase
         // change may not come.
         active()
@@ -44,8 +48,10 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
     /// #buzz-vim-ios-crash. A logged-in member's send lands there; anyone
     /// else's fails and the report stays for the next launch.
     static let channel = "19701ec5-606d-46b9-a4e5-60605054c42a"
-    /// Reports sent and not yet confirmed: message id -> folder.
+    /// Reports sent and not yet confirmed: message id -> folder, and the
+    /// client that sent them (a new login's client doesn't know those ids).
     private var sending: [String: URL] = [:]
+    private weak var sender: Client?
     /// Folders tried this run: one try per launch.
     private var tried: Set<String> = []
     /// Something new may be pending (launch, a MetricKit payload).
@@ -55,6 +61,10 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
     /// report (summary + its JSON attached); its folder goes once the relay
     /// confirms the message. A failed send leaves it for the next launch.
     func post(_ client: Client) {
+        if sender !== client {
+            sending = [:]
+            sender = client
+        }
         if !sending.isEmpty {
             let open = Set(client.unconfirmed())
             for (id, dir) in sending where !open.contains(id) {
@@ -149,10 +159,15 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
         for p in payloads { save(p.jsonRepresentation(), as: "metrics.json") }
     }
 
-    /// A new report folder holding one file.
+    /// A new report folder holding one file. Written beside pending/ and
+    /// moved in whole, so `post` never sees it empty.
     private func save(_ data: Data, as name: String) {
-        let dir = newReport()
-        try? data.write(to: dir.appendingPathComponent(name))
+        let fm = FileManager.default
+        let tmp = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: pending, withIntermediateDirectories: true)
+        try? data.write(to: tmp.appendingPathComponent(name))
+        try? fm.moveItem(at: tmp, to: pending.appendingPathComponent(tmp.lastPathComponent))
         DispatchQueue.main.async { self.fresh = true }
     }
 
