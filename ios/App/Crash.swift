@@ -7,9 +7,9 @@ import os
 /// `live/` is this run's: `running` (set in the foreground, so still there
 /// after a crash or kill), `crumbs` (the last 60 breadcrumbs) and
 /// `panic.txt` (Rust). `pending/<uuid>/` holds reports waiting to be
-/// posted. MetricKit hands
-/// over crash and hang diagnostics on the launch after they happen, and
-/// exit-reason counts once a day; each payload becomes its own report.
+/// posted. MetricKit hands over crash and hang diagnostics on the launch
+/// after they happen, and exit-reason counts once a day; each payload
+/// becomes its own report.
 final class Crash: NSObject, MXMetricManagerSubscriber {
     static let shared = Crash()
 
@@ -21,11 +21,67 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
     /// Once, first thing at launch.
     func start() {
         try? FileManager.default.createDirectory(at: live, withIntermediateDirectories: true)
+        collect()
         installPanicHook(path: live.appendingPathComponent("panic.txt").path)
         MXMetricManager.shared.add(self)
         // The app only launches in the foreground; the first scene phase
         // change may not come.
         active()
+    }
+
+    /// Last run's files become a report when it ended in the foreground
+    /// (the marker is still there) or panicked.
+    private func collect() {
+        let fm = FileManager.default
+        let marks = ["running", "panic.txt"]
+        guard marks.contains(where: { fm.fileExists(atPath: live.appendingPathComponent($0).path) }) else { return }
+        let dir = newReport()
+        for name in marks + ["crumbs"] {
+            try? fm.moveItem(at: live.appendingPathComponent(name), to: dir.appendingPathComponent(name))
+        }
+    }
+
+    /// #buzz-vim-ios-crash. A logged-in member's send lands there; anyone
+    /// else's fails and the report stays for the next launch.
+    static let channel = "19701ec5-606d-46b9-a4e5-60605054c42a"
+    /// Reports sent and not yet confirmed: message id -> folder.
+    private var sending: [String: URL] = [:]
+    /// Folders tried this run: one try per launch.
+    private var tried: Set<String> = []
+    /// Something new may be pending (launch, a MetricKit payload).
+    private var fresh = true
+
+    /// From Model.bump, on the main thread. Online, post each pending
+    /// report (summary + its JSON attached); its folder goes once the relay
+    /// confirms the message. A failed send leaves it for the next launch.
+    func post(_ client: Client) {
+        if !sending.isEmpty {
+            let open = Set(client.unconfirmed())
+            for (id, dir) in sending where !open.contains(id) {
+                try? FileManager.default.removeItem(at: dir)
+                sending[id] = nil
+            }
+        }
+        guard fresh, client.conn() == .online else { return }
+        fresh = false
+        let dirs = (try? FileManager.default.contentsOfDirectory(at: pending, includingPropertiesForKeys: nil)) ?? []
+        for dir in dirs where !tried.contains(dir.lastPathComponent) {
+            tried.insert(dir.lastPathComponent)
+            guard let report = crashReport(dir: dir.path) else {
+                try? FileManager.default.removeItem(at: dir)
+                continue
+            }
+            Task { @MainActor in
+                do {
+                    let file = try await client.upload(bytes: Data(report.json.utf8), mime: "application/json")
+                    let id = try client.send(channel: Crash.channel, root: nil, text: report.summary,
+                                             attachments: [file], to: [])
+                    self.sending[id] = dir
+                } catch {
+                    NSLog("crash report not sent: \(error)")
+                }
+            }
+        }
     }
 
     /// The tab on screen, for breadcrumbs: its label, never message text.
@@ -97,6 +153,7 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
     private func save(_ data: Data, as name: String) {
         let dir = newReport()
         try? data.write(to: dir.appendingPathComponent(name))
+        DispatchQueue.main.async { self.fresh = true }
     }
 
     private func newReport() -> URL {

@@ -203,6 +203,7 @@ final class Model {
             say(last)
         }
         if let c = client {
+            Crash.shared.post(c)
             notifier.check(c, quiet: Push.shared.live)
             Push.shared.refresh(c, relay: relay)
         }

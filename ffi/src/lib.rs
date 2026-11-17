@@ -45,7 +45,7 @@ pub use control::{
     ControlOverview, ControlReaction, ControlRequest, ControlRow, ControlSeat, ControlSeries,
     ControlStatusDay, ControlTable, ControlTile, ControlUnit, DeltaTone, control_value_label,
 };
-pub use crash::{force_panic, install_panic_hook};
+pub use crash::{CrashReport, crash_report, force_panic, install_panic_hook};
 pub use pairing::{PairStep, Pairing};
 pub use push::{PushChallenge, PushDelegation, PushNote, PushRelay};
 pub use routing::{
@@ -2400,12 +2400,16 @@ impl Engine {
     ) -> Result<String, BuzzError> {
         let mut content = text.trim_end().to_string();
         for a in attachments {
-            let label = if a.mime.starts_with("video/") {
-                "video"
+            // Anything else (a crash report's JSON) is a plain link, so
+            // Desktop draws a file card, not a broken image.
+            let link = if a.mime.starts_with("video/") {
+                "![video]"
+            } else if a.mime.starts_with("image/") {
+                "![image]"
             } else {
-                "image"
+                "[file]"
             };
-            content.push_str(&format!("\n![{label}]({})", a.url));
+            content.push_str(&format!("\n{link}({})", a.url));
         }
         let content = content.trim_start_matches('\n').to_string();
         if content.is_empty() {
