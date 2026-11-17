@@ -16,10 +16,12 @@ struct BuzzVimApp: App {
         .onChange(of: phase) { _, now in
             switch now {
             case .background:
+                Crash.shared.background()
                 model.client?.setVisible(visible: false)
                 model.client?.flush()
                 model.saveContext()
             case .active:
+                Crash.shared.active()
                 Push.shared.retryStop()
                 model.client?.setVisible(visible: true)
                 model.client?.resume()

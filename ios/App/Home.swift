@@ -147,6 +147,8 @@ struct Home: View {
         }
         .onChange(of: tabs.map(\.id)) { _, _ in settle(client.tabs()) }
         .onChange(of: selected) { _, now in
+            Crash.shared.tab = tabs.first { $0.id == now }?.label ?? now ?? ""
+            Crash.shared.crumb("tab")
             client.openChannel(channel: channelPage(now))
             if fallback {
                 fallback = false
@@ -407,7 +409,10 @@ struct Header: View {
                     .padding(.horizontal, 22)
                     .padding(.top, -8)
                     .contentShape(Rectangle())
-                    .onTapGesture { showChecklist = true }
+                    .onTapGesture {
+                        Crash.shared.crumb("loop line tap")
+                        showChecklist = true
+                    }
             } else if channelPage(selected) != nil, flags > 0 {
                 Text("⚑ \(flags) need you")
                     .font(.small)
@@ -416,6 +421,7 @@ struct Header: View {
                     .padding(.top, -8)
                     .contentShape(Rectangle())
                     .onTapGesture {
+                        Crash.shared.crumb("⚑ tap")
                         // The next flagged tab, oldest first and round, as `!`.
                         let next = client.nextFlagged(current: selected)
                         withAnimation(.easeOut(duration: 0.2)) { selected = next ?? selected }
