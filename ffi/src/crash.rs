@@ -86,8 +86,9 @@ pub fn crash_report(dir: String) -> Option<CrashReport> {
     }
     let text = |name: &str| files.get(name).and_then(Value::as_str).unwrap_or("");
     let mut lines = vec![];
-    if let Some(Value::String(r)) = files.get("running") {
-        lines.push(format!("died in the foreground: {}", r.trim()));
+    let running = text("running").trim();
+    if !running.is_empty() {
+        lines.push(format!("died in the foreground: {running}"));
     }
     for l in text("panic.txt").lines().take(3) {
         lines.push(format!("panic: {l}"));
@@ -116,16 +117,11 @@ pub fn crash_report(dir: String) -> Option<CrashReport> {
     })
 }
 
-/// One line per MetricKit diagnostic: its kind and the metadata that says
-/// why (exception type and signal, termination reason, hang duration).
+/// One line per MetricKit crash or hang diagnostic: its kind and the
+/// metadata that says why (exception type and signal, termination reason,
+/// hang duration). CPU, disk-write and launch diagnostics aren't deaths.
 fn diagnostics(payload: &Value) -> Vec<String> {
-    const KINDS: [(&str, &str); 5] = [
-        ("crashDiagnostics", "crash"),
-        ("hangDiagnostics", "hang"),
-        ("cpuExceptionDiagnostics", "cpu exception"),
-        ("diskWriteExceptionDiagnostics", "disk write exception"),
-        ("appLaunchDiagnostics", "slow launch"),
-    ];
+    const KINDS: [(&str, &str); 2] = [("crashDiagnostics", "crash"), ("hangDiagnostics", "hang")];
     const KEYS: [&str; 7] = [
         "exceptionType",
         "exceptionCode",
@@ -153,32 +149,27 @@ fn diagnostics(payload: &Value) -> Vec<String> {
     out
 }
 
-/// The day's abnormal exits from a MetricKit metrics payload, by kind,
-/// e.g. "foreground exits: MemoryResourceLimit 2". Normal exits are left out.
+/// The day's abnormal foreground exits from a MetricKit metrics payload,
+/// by kind, e.g. "foreground exits: MemoryResourceLimit 2". Normal exits
+/// are left out, and so are background kills (routine, not crashes).
 fn exits(payload: &Value) -> Vec<String> {
-    let mut out = vec![];
-    for (side, key) in [
-        ("foreground", "foregroundExitData"),
-        ("background", "backgroundExitData"),
-    ] {
-        let Some(counts) = payload["applicationExitMetrics"][key].as_object() else {
-            continue;
-        };
-        let parts: Vec<String> = counts
-            .iter()
-            .filter(|(k, v)| !k.contains("Normal") && v.as_u64().unwrap_or(0) > 0)
-            .map(|(k, v)| {
-                let k = k
-                    .trim_start_matches("cumulative")
-                    .trim_end_matches("ExitCount");
-                format!("{k} {v}")
-            })
-            .collect();
-        if !parts.is_empty() {
-            out.push(format!("{side} exits: {}", parts.join(", ")));
-        }
+    let Some(counts) = payload["applicationExitMetrics"]["foregroundExitData"].as_object() else {
+        return vec![];
+    };
+    let parts: Vec<String> = counts
+        .iter()
+        .filter(|(k, v)| !k.contains("Normal") && v.as_u64().unwrap_or(0) > 0)
+        .map(|(k, v)| {
+            let k = k
+                .trim_start_matches("cumulative")
+                .trim_end_matches("ExitCount");
+            format!("{k} {v}")
+        })
+        .collect();
+    match parts.is_empty() {
+        true => vec![],
+        false => vec![format!("foreground exits: {}", parts.join(", "))],
     }
-    out
 }
 
 #[cfg(test)]
@@ -251,11 +242,22 @@ mod tests {
     }
 
     #[test]
+    fn metrickit_non_death_diagnostics_post_nothing() {
+        let d = json!({"cpuExceptionDiagnostics": [{"diagnosticMetaData": {"exceptionType": 1}}],
+                       "diskWriteExceptionDiagnostics": [{"diagnosticMetaData": {}}],
+                       "appLaunchDiagnostics": [{"diagnosticMetaData": {}}]});
+        let dir = folder(&[("diagnostic.json", &d.to_string())]);
+        let r = crash_report(dir.clone());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(r.is_none());
+    }
+
+    #[test]
     fn daily_metrics_post_only_with_abnormal_exits() {
         let m = |memory: u64| {
             json!({"applicationExitMetrics": {
                 "foregroundExitData": {"cumulativeNormalAppExitCount": 4, "cumulativeMemoryResourceLimitExitCount": memory},
-                "backgroundExitData": {"cumulativeNormalAppExitCount": 9, "cumulativeMemoryPressureExitCount": 0}
+                "backgroundExitData": {"cumulativeNormalAppExitCount": 9, "cumulativeMemoryPressureExitCount": 3}
             }})
             .to_string()
         };

@@ -39,7 +39,8 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
         let fm = FileManager.default
         let marks = ["running", "panic.txt"]
         guard marks.contains(where: { fm.fileExists(atPath: live.appendingPathComponent($0).path) }) else { return }
-        let dir = newReport()
+        let dir = pending.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         for name in marks + ["crumbs"] {
             try? fm.moveItem(at: live.appendingPathComponent(name), to: dir.appendingPathComponent(name))
         }
@@ -159,21 +160,14 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
         for p in payloads { save(p.jsonRepresentation(), as: "metrics.json") }
     }
 
-    /// A new report folder holding one file. Written beside pending/ and
-    /// moved in whole, so `post` never sees it empty.
+    /// A new report folder holding one file. MetricKit calls in off the
+    /// main thread; writing on main means `post` never sees it half made.
     private func save(_ data: Data, as name: String) {
-        let fm = FileManager.default
-        let tmp = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)
-        try? fm.createDirectory(at: pending, withIntermediateDirectories: true)
-        try? data.write(to: tmp.appendingPathComponent(name))
-        try? fm.moveItem(at: tmp, to: pending.appendingPathComponent(tmp.lastPathComponent))
-        DispatchQueue.main.async { self.fresh = true }
-    }
-
-    private func newReport() -> URL {
-        let dir = pending.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+        DispatchQueue.main.async {
+            let dir = self.pending.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: dir.appendingPathComponent(name))
+            self.fresh = true
+        }
     }
 }

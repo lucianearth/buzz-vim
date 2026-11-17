@@ -72,10 +72,12 @@ final class Model {
             try? start(relay: env["BUZZ_VIM_RELAY"] ?? Model.defaultRelay, secret: secret,
                        authTag: env["BUZZ_VIM_AUTH_TAG"])
         }
+        #if DEBUG
         // Simulator check of crash reporting only: a Rust panic 5 s in.
         if ProcessInfo.processInfo.environment["BUZZ_VIM_FORCE_PANIC"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { forcePanic() }
         }
+        #endif
     }
 
     func login(relay: String, secret: String) {
