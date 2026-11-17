@@ -59,6 +59,7 @@ final class Model {
     }
 
     init() {
+        Crash.shared.start()
         // A logout's push stop that didn't get through.
         Push.shared.retryStop()
         if let secret = Keychain.read() {
