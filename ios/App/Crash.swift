@@ -2,7 +2,8 @@ import Foundation
 import MetricKit
 
 /// Crash self-reporting. Everything lives under Application Support/crash:
-/// `pending/<stamp>/` holds reports waiting to be posted. MetricKit hands
+/// `live/` is this run's (Rust panics), `pending/<uuid>/` holds reports
+/// waiting to be posted. MetricKit hands
 /// over crash and hang diagnostics on the launch after they happen, and
 /// exit-reason counts once a day; each payload becomes its own report.
 final class Crash: NSObject, MXMetricManagerSubscriber {
@@ -11,9 +12,12 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
     let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("crash", isDirectory: true)
     var pending: URL { root.appendingPathComponent("pending", isDirectory: true) }
+    var live: URL { root.appendingPathComponent("live", isDirectory: true) }
 
     /// Once, first thing at launch.
     func start() {
+        try? FileManager.default.createDirectory(at: live, withIntermediateDirectories: true)
+        installPanicHook(path: live.appendingPathComponent("panic.txt").path)
         MXMetricManager.shared.add(self)
     }
 

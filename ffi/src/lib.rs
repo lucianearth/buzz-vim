@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
 mod control;
+mod crash;
 mod pairing;
 mod pq;
 mod push;
@@ -44,6 +45,7 @@ pub use control::{
     ControlOverview, ControlReaction, ControlRequest, ControlRow, ControlSeat, ControlSeries,
     ControlStatusDay, ControlTable, ControlTile, ControlUnit, DeltaTone, control_value_label,
 };
+pub use crash::{force_panic, install_panic_hook};
 pub use pairing::{PairStep, Pairing};
 pub use push::{PushChallenge, PushDelegation, PushNote, PushRelay};
 pub use routing::{
