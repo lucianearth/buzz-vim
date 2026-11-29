@@ -336,7 +336,9 @@ impl Relay {
         let sha = hex::encode(Sha256::digest(&bytes));
         // Cheap to clone for the legacy-endpoint retry.
         let bytes = bytes::Bytes::from(bytes);
-        let timeout = if mime.starts_with("video/") { 600 } else { 120 };
+        // Images are capped at 50 MB; video and other files go up to 500 and
+        // 100 MB, which need the longer timeout on a slow uplink.
+        let timeout = if mime.starts_with("image/") { 120 } else { 600 };
         let mut url = format!("{}/upload", self.base);
         for legacy in [false, true] {
             if legacy {
