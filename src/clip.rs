@@ -1,12 +1,14 @@
 //! Getting files into a message: the clipboard (Ctrl+V) and drag-and-drop
-//! (the terminal pastes the dropped file's path). Nothing here uploads;
-//! it only builds a `Pending` that the confirm box shows first.
+//! (the terminal pastes the dropped file's path). Any file goes: the media
+//! the relay embeds are sniffed, the rest upload as
+//! `application/octet-stream` and the relay sniffs them itself. Nothing
+//! here uploads; it only builds a `Pending` that the confirm box shows first.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::relay::{ALLOWED_MIMES, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES};
+use crate::relay::{MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES};
 
 pub struct Pending {
     pub name: String,
@@ -35,7 +37,7 @@ pub fn human_size(n: usize) -> String {
     }
 }
 
-/// Sniff type from magic bytes, the same set the relay accepts.
+/// Sniff type from magic bytes: the media the relay embeds.
 pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
     let m = match bytes {
         [0x89, b'P', b'N', b'G', ..] => "image/png",
@@ -69,14 +71,10 @@ pub fn check(bytes: &[u8]) -> Result<&'static str> {
 /// Type from the first bytes, size from `len`, so a file can be refused
 /// before it is read.
 fn check_head(head: &[u8], len: usize) -> Result<&'static str> {
-    let Some(mime) = sniff(head) else {
-        bail!("Buzz only takes png, jpeg, gif, webp and mp4 uploads")
-    };
-    debug_assert!(ALLOWED_MIMES.contains(&mime));
-    let max = if mime.starts_with("video/") {
-        MAX_VIDEO_BYTES
-    } else {
-        MAX_IMAGE_BYTES
+    let (mime, max) = match sniff(head) {
+        Some(m) if m.starts_with("video/") => (m, MAX_VIDEO_BYTES),
+        Some(m) => (m, MAX_IMAGE_BYTES),
+        None => ("application/octet-stream", MAX_FILE_BYTES),
     };
     if len > max {
         bail!("too big: {} (limit {})", human_size(len), human_size(max));
@@ -103,15 +101,38 @@ pub fn from_file(path: &Path, source: &'static str) -> Result<Pending> {
     let mut bytes = head;
     f.read_to_end(&mut bytes).with_context(ctx)?;
     Ok(Pending {
-        name: path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "file".into()),
+        name: file_name(path),
         mime: mime.to_string(),
-        dims: dims(&bytes),
+        dims: mime.starts_with("image/").then(|| dims(&bytes)).flatten(),
         bytes,
         source,
     })
+}
+
+/// A file's name as relay `filename` metadata takes it (`buzz-cli`
+/// attachment_name): its basename with control characters and path
+/// separators as spaces, capped at 255 UTF-8 bytes.
+fn file_name(path: &Path) -> String {
+    let base = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut name = String::new();
+    for c in base.chars() {
+        let c = if c.is_control() || c == '/' || c == '\\' {
+            ' '
+        } else {
+            c
+        };
+        if name.len() + c.len_utf8() > 255 {
+            break;
+        }
+        name.push(c);
+    }
+    match name.trim() {
+        "" => "File".to_string(),
+        trimmed => trimmed.to_string(),
+    }
 }
 
 /// A paste that is really a dropped file: one or more paths, possibly
@@ -213,7 +234,7 @@ pub fn from_clipboard() -> Result<Pending> {
             return from_file(p, "clipboard");
         }
     }
-    bail!("nothing pasteable on the clipboard (images, or files Buzz accepts)")
+    bail!("nothing pasteable on the clipboard (an image, or a file)")
 }
 
 #[cfg(test)]
@@ -234,12 +255,35 @@ mod tests {
         );
         assert!(dropped_paths("just some text").is_empty());
         assert_eq!(sniff(b"\x89PNG...."), Some("image/png"));
-        assert!(check(b"%PDF-1.7").is_err());
         let p = from_file(&f, "drop").unwrap();
         assert_eq!(
             (p.mime.as_str(), p.name.as_str()),
             ("image/png", "my shot.png")
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn any_file_goes_up_to_its_limit() {
+        let dir = std::env::temp_dir().join(format!("bv-any-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("page.html");
+        std::fs::write(&f, b"<!doctype html><p>hi</p>").unwrap();
+        let p = from_file(&f, "drop").unwrap();
+        assert_eq!(
+            (p.mime.as_str(), p.name.as_str(), p.dims),
+            ("application/octet-stream", "page.html", None)
+        );
+        assert_eq!(check(b"%PDF-1.7").unwrap(), "application/octet-stream");
+        // Media keep their own type and limit; other files get 100 MB.
+        assert_eq!(check(b"\x89PNG\r\n\x1a\nrest").unwrap(), "image/png");
+        assert!(check_head(b"\x89PNG\r\n\x1a\n", MAX_IMAGE_BYTES + 1).is_err());
+        assert!(check_head(b"<html>", MAX_IMAGE_BYTES + 1).is_ok());
+        let e = check_head(b"<html>", MAX_FILE_BYTES + 1).unwrap_err();
+        assert!(e.to_string().contains("limit 100.0 MB"), "{e}");
+        // The name is the basename, made safe for imeta.
+        assert_eq!(file_name(Path::new("/tmp/a\nb.html")), "a b.html");
+        assert_eq!(file_name(Path::new("/")), "File");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

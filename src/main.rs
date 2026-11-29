@@ -775,6 +775,65 @@ mod tests {
         assert_eq!(app.quick_draft.text, "next one\n\nwhy?");
     }
 
+    /// A file that isn't media goes out as a named link with its name on
+    /// the imeta, as `buzz-cli` sends it; an image still embeds.
+    #[tokio::test]
+    async fn a_file_attachment_sends_as_a_named_link() {
+        let relay = relay::Relay::new("http://127.0.0.1:1", nostr::Keys::generate(), None).unwrap();
+        let (live_tx, _live_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut sync = sync::Sync::new(relay, live_tx, tx);
+        let mut app = App::new("me".into(), None);
+        let ch = "2130646b-d6c8-4ec3-93e3-36f77bee1a37".to_string();
+        app.tabs = vec![ch.clone()];
+        let blob = |url: &str, mime: &str, name: &str| relay::BlobDescriptor {
+            url: url.into(),
+            sha256: "ab".repeat(32),
+            size: 12,
+            mime_type: mime.into(),
+            dim: None,
+            blurhash: None,
+            thumb: None,
+            name: Some(name.into()),
+        };
+        app.draft_mut().insert("see");
+        app.draft_mut().attachments = vec![
+            blob(
+                "https://r/media/a",
+                "application/octet-stream",
+                "my [page].html",
+            ),
+            blob("https://r/media/b", "image/png", "shot.png"),
+        ];
+        sync.run(
+            &mut app,
+            Action::Send {
+                channel: ch,
+                root: None,
+                parent: None,
+            },
+        );
+        let sync::Msg::Sent { id, .. } = rx.recv().await.unwrap() else {
+            panic!("expected a send result");
+        };
+        let sent = app.pending_sends[&id].2.sent_as.as_ref().unwrap();
+        assert_eq!(
+            sent.content,
+            "see\n[my \\[page\\].html](<https://r/media/a>)\n![image](https://r/media/b)"
+        );
+        let imeta: Vec<Vec<String>> = sent
+            .event
+            .tags
+            .iter()
+            .map(|t| t.as_slice().to_vec())
+            .filter(|t| t[0] == "imeta")
+            .collect();
+        assert_eq!(imeta.len(), 2);
+        assert!(imeta[0].contains(&"filename my [page].html".to_string()));
+        assert!(imeta[0].contains(&"m application/octet-stream".to_string()));
+        assert!(imeta[1].contains(&"filename shot.png".to_string()));
+    }
+
     /// A dropped file is read off the UI loop, then offered for upload.
     #[tokio::test]
     async fn dropped_files_are_read_in_the_background() {

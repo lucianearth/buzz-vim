@@ -2932,7 +2932,7 @@ fn draw_compose(f: &mut Frame, app: &mut App, area: Rect) {
             .map(|a| {
                 format!(
                     "▣ {} {}",
-                    a.mime_type,
+                    a.name.as_deref().unwrap_or(&a.mime_type),
                     crate::clip::human_size(a.size as usize)
                 )
             })
