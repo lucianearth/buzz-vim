@@ -863,7 +863,7 @@ impl Sync {
             _ => None,
         };
         let Ok(uuid) = uuid::Uuid::parse_str(&channel) else {
-            *app.draft_mut() = draft;
+            *app.draft_for(&channel, root.as_deref()) = draft;
             app.say("bad channel id");
             return;
         };
@@ -898,7 +898,7 @@ impl Sync {
             Ok(ev) => ev,
             Err(e) => {
                 app.say(format!("couldn't build message: {e}"));
-                *app.draft_mut() = draft;
+                *app.draft_for(&channel, root.as_deref()) = draft;
                 return;
             }
         };

@@ -541,8 +541,7 @@ fn handle(app: &mut App, sync: &mut Sync, msg: Msg, restore_active: &mut Option<
                 }
                 Err(e) => {
                     app.store.remove_message(&id);
-                    // Put the text back so nothing is lost: in its own box if that
-                    // conversation is still open, otherwise in the one in front of you.
+                    // Put the text back in its own conversation's box so nothing is lost.
                     let Some((channel, root, mut d)) = pending else {
                         app.say(format!("not sent: {e}"));
                         return;
@@ -552,23 +551,21 @@ fn handle(app: &mut App, sync: &mut Sync, msg: Msg, restore_active: &mut Option<
                     if e.to_string().starts_with("relay rejected") {
                         d.sent_as = None;
                     }
-                    match app.draft_for(&channel, root.as_deref()) {
-                        Some(slot) => {
-                            slot.restore(d);
-                            app.say(format!("not sent: {e}. Your text is back in its box."));
-                        }
-                        None => {
-                            app.draft_mut().restore(d);
-                            let name = app
-                                .store
-                                .channels
-                                .get(&channel)
-                                .map(ui::channel_label)
-                                .unwrap_or(channel);
-                            app.say(format!(
-                                "not sent to {name}: {e}. Your text is in this box now."
-                            ));
-                        }
+                    let here = app.draft_target() == Some((channel.clone(), root.clone()));
+                    app.draft_for(&channel, root.as_deref()).restore(d);
+                    if here {
+                        app.say(format!("not sent: {e}. Your text is back in its box."));
+                    } else {
+                        let name = app
+                            .store
+                            .channels
+                            .get(&channel)
+                            .map(ui::channel_label)
+                            .unwrap_or(channel);
+                        let place = if root.is_some() { "thread in " } else { "" };
+                        app.say(format!(
+                            "not sent to {name}: {e}. Your text is back in its {place}box there."
+                        ));
                     }
                 }
             }
@@ -609,18 +606,12 @@ fn handle(app: &mut App, sync: &mut Sync, msg: Msg, restore_active: &mut Option<
             match r {
                 Ok(d) => {
                     let here = app.draft_target() == Some((channel.clone(), root.clone()));
-                    match app.draft_for(&channel, root.as_deref()) {
-                        Some(draft) => {
-                            draft.attachments.push(d);
-                            if here {
-                                app.mode = keys::Mode::Insert;
-                            }
-                            app.say("attached. ⏎ sends it");
-                        }
-                        None => app.say(format!(
-                            "uploaded, but that conversation is closed, so it wasn't attached: {}",
-                            d.url
-                        )),
+                    app.draft_for(&channel, root.as_deref()).attachments.push(d);
+                    if here {
+                        app.mode = keys::Mode::Insert;
+                        app.say("attached. ⏎ sends it");
+                    } else {
+                        app.say("attached to the draft where you started the upload");
                     }
                 }
                 Err(e) => app.say(format!("upload failed: {e}")),
@@ -739,7 +730,8 @@ mod tests {
             assert!(result.is_err());
             sent.push(id.clone());
             handle(&mut app, &mut sync, msg, &mut restore);
-            assert!(!app.draft_ref().is_empty());
+            // Back in the box of the conversation it was for.
+            assert!(!app.draft_for(to, None).is_empty());
         }
         // Unchanged text: the same event. Edited text, or another channel:
         // a new one.
