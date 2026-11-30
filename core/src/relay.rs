@@ -22,6 +22,9 @@ pub const ALLOWED_MIMES: &[&str] = &[
 /// Also the most a download reads, so one oversized "image" can't eat memory.
 pub const MAX_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 pub const MAX_VIDEO_BYTES: usize = 500 * 1024 * 1024;
+/// Any other file: the relay sniffs it and stores what it can't name as
+/// `application/octet-stream` (`buzz-cli` MAX_FILE_BYTES).
+pub const MAX_FILE_BYTES: usize = 100 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Relay {
@@ -47,6 +50,10 @@ pub struct BlobDescriptor {
     pub blurhash: Option<String>,
     #[serde(default)]
     pub thumb: Option<String>,
+    /// The file's name as we uploaded it, sent as imeta `filename`. Ours,
+    /// never the relay's.
+    #[serde(skip)]
+    pub name: Option<String>,
 }
 
 impl BlobDescriptor {
@@ -68,7 +75,31 @@ impl BlobDescriptor {
         if let Some(th) = &self.thumb {
             tag.push(format!("thumb {th}"));
         }
+        if let Some(name) = &self.name {
+            tag.push(format!("filename {name}"));
+        }
         tag
+    }
+
+    /// The Markdown a message carries for it, as `buzz-cli` writes it:
+    /// media the relay takes inline embed, any other file is a named link.
+    pub fn markdown(&self) -> String {
+        if ALLOWED_MIMES.contains(&self.mime_type.as_str()) {
+            let label = if self.mime_type.starts_with("video/") {
+                "video"
+            } else {
+                "image"
+            };
+            return format!("![{label}]({})", self.url);
+        }
+        let mut label = String::new();
+        for c in self.name.as_deref().unwrap_or("File").chars() {
+            if "\\`*_{}[]()!<>&".contains(c) {
+                label.push('\\');
+            }
+            label.push(c);
+        }
+        format!("[{label}](<{}>)", self.url)
     }
 }
 
@@ -305,7 +336,9 @@ impl Relay {
         let sha = hex::encode(Sha256::digest(&bytes));
         // Cheap to clone for the legacy-endpoint retry.
         let bytes = bytes::Bytes::from(bytes);
-        let timeout = if mime.starts_with("video/") { 600 } else { 120 };
+        // Images are capped at 50 MB; video and other files go up to 500 and
+        // 100 MB, which need the longer timeout on a slow uplink.
+        let timeout = if mime.starts_with("image/") { 120 } else { 600 };
         let mut url = format!("{}/upload", self.base);
         for legacy in [false, true] {
             if legacy {

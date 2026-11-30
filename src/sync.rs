@@ -732,7 +732,13 @@ impl Sync {
                 };
                 app.uploading = true;
                 let r = self.relay.clone();
-                self.spawn(async move { Msg::Uploaded(r.upload(p.bytes, &p.mime).await, target) });
+                self.spawn(async move {
+                    let result = r.upload(p.bytes, &p.mime).await.map(|mut d| {
+                        d.name = Some(p.name);
+                        d
+                    });
+                    Msg::Uploaded(result, target)
+                });
             }
             Action::LoadImage(url) => self.load_image(app, url),
             Action::OpenThread { channel, root } => self.open_thread(&channel, &root),
@@ -828,12 +834,8 @@ impl Sync {
     ) {
         let mut content = draft.text.trim_end().to_string();
         for a in &draft.attachments {
-            let label = if a.mime_type.starts_with("video/") {
-                "video"
-            } else {
-                "image"
-            };
-            content.push_str(&format!("\n![{label}]({})", a.url));
+            content.push('\n');
+            content.push_str(&a.markdown());
         }
         let content = content.trim_start_matches('\n').to_string();
         let mut mentions = draft.mention_pubkeys();
@@ -861,7 +863,7 @@ impl Sync {
             _ => None,
         };
         let Ok(uuid) = uuid::Uuid::parse_str(&channel) else {
-            *app.draft_mut() = draft;
+            *app.draft_for(&channel, root.as_deref()) = draft;
             app.say("bad channel id");
             return;
         };
@@ -896,7 +898,7 @@ impl Sync {
             Ok(ev) => ev,
             Err(e) => {
                 app.say(format!("couldn't build message: {e}"));
-                *app.draft_mut() = draft;
+                *app.draft_for(&channel, root.as_deref()) = draft;
                 return;
             }
         };

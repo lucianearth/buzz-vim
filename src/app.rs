@@ -231,8 +231,10 @@ pub struct App {
     /// open thread: (channel, root) and selected reply
     pub thread: Option<(String, String)>,
     pub thread_selected: Option<String>,
-    pub draft: Draft,
-    pub thread_draft: Draft,
+    /// Unsent text per conversation: (channel, thread root) -> draft.
+    pub drafts: HashMap<(String, Option<String>), Draft>,
+    /// Where typing goes when no channel is open.
+    pub stray_draft: Draft,
     pub mention_pick: usize,
     pub pending: Option<Pending>,
     pub uploading: bool,
@@ -405,8 +407,8 @@ impl App {
             selected: HashMap::new(),
             thread: None,
             thread_selected: None,
-            draft: Draft::default(),
-            thread_draft: Draft::default(),
+            drafts: HashMap::new(),
+            stray_draft: Draft::default(),
             mention_pick: 0,
             pending: None,
             uploading: false,
@@ -565,10 +567,9 @@ impl App {
     }
 
     pub fn draft_mut(&mut self) -> &mut Draft {
-        if self.focus == Pane::Thread && self.thread.is_some() {
-            &mut self.thread_draft
-        } else {
-            &mut self.draft
+        match self.draft_target() {
+            Some((channel, root)) => self.drafts.entry((channel, root)).or_default(),
+            None => &mut self.stray_draft,
         }
     }
 
@@ -580,16 +581,11 @@ impl App {
         }
     }
 
-    /// The draft for a channel or thread, if it is still open.
-    pub fn draft_for(&mut self, channel: &str, root: Option<&str>) -> Option<&mut Draft> {
-        match root {
-            Some(r) => match &self.thread {
-                Some((c, tr)) if c == channel && tr == r => Some(&mut self.thread_draft),
-                _ => None,
-            },
-            None if self.current() == Some(channel) => Some(&mut self.draft),
-            None => None,
-        }
+    /// The draft for a channel (root None) or a thread, open or not.
+    pub fn draft_for(&mut self, channel: &str, root: Option<&str>) -> &mut Draft {
+        self.drafts
+            .entry((channel.to_string(), root.map(str::to_string)))
+            .or_default()
     }
 
     /// A keypress in the compose box: a typing pulse, at most one per
@@ -608,10 +604,10 @@ impl App {
     }
 
     pub fn draft_ref(&self) -> &Draft {
-        if self.focus == Pane::Thread && self.thread.is_some() {
-            &self.thread_draft
-        } else {
-            &self.draft
+        static EMPTY: std::sync::LazyLock<Draft> = std::sync::LazyLock::new(Draft::default);
+        match self.draft_target() {
+            Some(key) => self.drafts.get(&key).unwrap_or(&EMPTY),
+            None => &self.stray_draft,
         }
     }
 
@@ -3738,6 +3734,32 @@ mod tests {
     }
 
     #[test]
+    fn each_channel_and_thread_keeps_its_own_draft() {
+        let mut app = App::new("me".into(), None);
+        app.tabs = vec!["a".into(), "b".into()];
+        app.draft_mut().insert("for a");
+        app.active = 1;
+        assert!(app.draft_ref().is_empty());
+        app.draft_mut().insert("for b");
+        app.thread = Some(("b".into(), "r1".into()));
+        app.focus = Pane::Thread;
+        assert!(app.draft_ref().is_empty());
+        app.draft_mut().insert("for r1");
+        app.thread = Some(("b".into(), "r2".into()));
+        assert!(app.draft_ref().is_empty());
+        app.thread = Some(("b".into(), "r1".into()));
+        assert_eq!(app.draft_ref().text, "for r1");
+        app.focus = Pane::Timeline;
+        assert_eq!(app.draft_ref().text, "for b");
+        app.active = 0;
+        assert_eq!(app.draft_ref().text, "for a");
+        // A failed send or a finished upload lands in its own conversation.
+        app.draft_for("b", Some("r2")).insert("back");
+        assert_eq!(app.draft_ref().text, "for a");
+        assert_eq!(app.drafts[&("b".into(), Some("r2".into()))].text, "back");
+    }
+
+    #[test]
     fn blank_insert_starts_with_last_bot() {
         let mut app = App::new("me".into(), None);
         app.tabs = vec!["ch".into()];
@@ -3770,26 +3792,26 @@ mod tests {
         ch.messages.insert("m3".into(), msg("m3", 30, &["al"]));
         let key = |app: &mut App, c| app.on_key(KeyEvent::from(c));
         key(&mut app, KeyCode::Char('i'));
-        assert_eq!(app.draft.text, "@taskbot ");
-        assert_eq!(app.draft.mention_pubkeys(), vec!["bot2".to_string()]);
+        assert_eq!(app.draft_mut().text, "@taskbot ");
+        assert_eq!(app.draft_mut().mention_pubkeys(), vec!["bot2".to_string()]);
         // Esc with nothing typed leaves no draft behind.
         key(&mut app, KeyCode::Esc);
-        assert!(app.draft.text.is_empty());
+        assert!(app.draft_mut().text.is_empty());
         // Sending to a bot remembers it, newer than history.
         key(&mut app, KeyCode::Char('i'));
-        app.draft.clear();
-        app.draft.insert("hi ");
-        app.draft.complete_mention(3, "judgebot", "bot1");
+        app.draft_mut().clear();
+        app.draft_mut().insert("hi ");
+        app.draft_mut().complete_mention(3, "judgebot", "bot1");
         app.send();
         assert_eq!(app.last_bot.get("ch").map(|b| b.0.as_str()), Some("bot1"));
-        app.draft.clear();
+        app.draft_mut().clear();
         key(&mut app, KeyCode::Char('i'));
-        assert_eq!(app.draft.text, "@judgebot ");
+        assert_eq!(app.draft_mut().text, "@judgebot ");
         // Something typed after it stays on Esc; a non-blank draft is left alone.
         key(&mut app, KeyCode::Char('x'));
         key(&mut app, KeyCode::Esc);
         key(&mut app, KeyCode::Char('i'));
-        assert_eq!(app.draft.text, "@judgebot x");
+        assert_eq!(app.draft_mut().text, "@judgebot x");
     }
 
     #[test]

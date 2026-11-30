@@ -308,6 +308,7 @@ impl From<&Attachment> for BlobDescriptor {
             dim: a.dim.clone(),
             blurhash: None,
             thumb: None,
+            name: None,
         }
     }
 }
