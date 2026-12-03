@@ -62,11 +62,13 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
   top with their vote keys (a digit votes the picked request, or the only one), a tile per topic (status
   color: ok green, warn amber, page red, no note dim; the newest note's first line; a 14-day sparkline of
   the topic's key metric: hooks cost per useful call, converge held runs, fleet-audit problems, upgrade
-  events, else notes per day), then the newest hooks note's gauges (value, baseline, delta: green better,
+  events, flow value per M tokens, else notes per day), then the newest hooks note's gauges (value, baseline, delta: green better,
   amber flag, red page; a flag is never green) and its seats. Tiles reflow down to 80 columns. `j` `k`
   move, `⏎` a request's note or a topic's days, `⏎` a day's note: its summary, images and details. hooks/1
   notes get the gauges, trend charts (one point per day, the baseline dashed), a hooks-alive strip, seats with dead hooks highlighted, agent types with their ⚑ flag
-  and ramp by repo; any other schema shows its JSON. A request shows its actions as `1`–`9` with votes and
+  and ramp by repo; flow/1 notes get value per M tokens, value per size point and size per M tokens stacked on one
+  day axis (that source's notes, a null is a gap), then the items: size, value (`10 (bet 3)` when the bet differs),
+  tokens and the item's own rates. Any other schema shows its JSON. A request shows its actions as `1`–`9` with votes and
   status: pressing one asks, then sends that reaction as your vote (only approvers', when it names any).
   `r` reloads. The channel is `control_channel` (`BUZZ_VIM_CONTROL_CHANNEL`), default #control
 - `B` in a channel picks whose Claude subscription its agents spend: this channel, or (`Tab`) the default

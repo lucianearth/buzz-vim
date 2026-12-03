@@ -735,7 +735,9 @@ private struct StatusChip: View {
 
 /// One note: who and when, its summary, its reactions, its request with
 /// the vote buttons; for hooks/1 the status strip, gauges, trend charts
-/// and tables; for anything else the details as JSON.
+/// and tables; for flow/1 its three rate charts, stacked, and its items
+/// table (all from the ffi, nothing flow-specific here); for anything else
+/// the details as JSON.
 private struct NotePage: View {
     let client: Client
     let id: String

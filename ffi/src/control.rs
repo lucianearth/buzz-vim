@@ -57,6 +57,8 @@ pub enum ControlUnit {
     Tokens,
     Pct,
     Count,
+    /// A rate with no unit of its own: 2 significant digits.
+    Ratio,
 }
 
 impl From<Unit> for ControlUnit {
@@ -65,6 +67,7 @@ impl From<Unit> for ControlUnit {
             Unit::Tokens => ControlUnit::Tokens,
             Unit::Pct => ControlUnit::Pct,
             Unit::Count => ControlUnit::Count,
+            Unit::Ratio => ControlUnit::Ratio,
         }
     }
 }
@@ -75,6 +78,7 @@ impl From<ControlUnit> for Unit {
             ControlUnit::Tokens => Unit::Tokens,
             ControlUnit::Pct => Unit::Pct,
             ControlUnit::Count => Unit::Count,
+            ControlUnit::Ratio => Unit::Ratio,
         }
     }
 }
@@ -266,7 +270,8 @@ pub struct ControlNote {
     pub replies: u32,
     pub request: Option<ControlRequest>,
     /// hooks/1: each day's status, the gauges, the trend charts over
-    /// `chart_days`, and the seats / agent types / ramp tables.
+    /// `chart_days`, and the seats / agent types / ramp tables. flow/1:
+    /// its three rate charts (drawn stacked) and its items table.
     pub strip: Vec<ControlStatusDay>,
     pub gauges: Vec<ControlGauge>,
     pub chart_days: Vec<String>,
@@ -617,6 +622,36 @@ fn hooks_tables(d: &Value) -> Vec<ControlTable> {
     .collect()
 }
 
+/// The flow/1 items table, as the terminal's note page has it.
+fn flow_tables(d: &Value) -> Vec<ControlTable> {
+    let rows: Vec<ControlRow> = control::flow_items(d)
+        .into_iter()
+        .map(|i| ControlRow {
+            hot: None,
+            cells: vec![
+                i.text,
+                i.size,
+                i.value,
+                i.tokens,
+                i.value_per_size,
+                i.size_per_mtok,
+            ],
+        })
+        .collect();
+    let (head, cells): (Vec<&str>, Vec<String>) = control::flow_totals(d).into_iter().unzip();
+    vec![
+        table(
+            "items, newest first (value: the bet in brackets when it differs)",
+            &["item", "size", "value", "tokens", "value/size", "size/Mtok"],
+            rows,
+        ),
+        table("totals", &head, vec![ControlRow { hot: None, cells }]),
+    ]
+    .into_iter()
+    .filter(|t| !t.rows.is_empty())
+    .collect()
+}
+
 pub(crate) fn note(
     board: &Board,
     n: &Note,
@@ -625,9 +660,12 @@ pub(crate) fn note(
     now: u64,
 ) -> ControlNote {
     let hooks = n.schema.as_deref() == Some("hooks/1") && n.details.is_ok();
+    let flow = n.schema.as_deref() == Some("flow/1") && n.details.is_ok();
     let source = n.source.clone().unwrap_or_default();
     let (chart_days, charts) = if hooks {
         control::hooks_charts(board, &source, n)
+    } else if flow {
+        control::flow_charts(board, &source, n)
     } else {
         (vec![], vec![])
     };
@@ -681,12 +719,13 @@ pub(crate) fn note(
                     .collect(),
             })
             .collect(),
-        tables: match (&n.details, hooks) {
-            (Ok(d), true) => hooks_tables(d),
+        tables: match &n.details {
+            Ok(d) if hooks => hooks_tables(d),
+            Ok(d) if flow => flow_tables(d),
             _ => vec![],
         },
-        details_json: match (&n.details, hooks) {
-            (Ok(d), false) => serde_json::to_string_pretty(d).ok(),
+        details_json: match &n.details {
+            Ok(d) if !hooks && !flow => serde_json::to_string_pretty(d).ok(),
             _ => None,
         },
         details_error: n.details.as_ref().err().cloned(),
@@ -1235,6 +1274,95 @@ mod tests {
     }
 
     #[test]
+    fn a_flow_note_gets_its_rate_charts_and_items() {
+        let bot = Keys::generate();
+        let mut b = Board::new(CH);
+        let d = |vpm: Value| {
+            json!({
+                "window_days": 14, "points": 4, "value": 11, "tokens": 2_450_000,
+                "value_per_mtok": vpm, "value_per_size": 2.75, "size_per_mtok": 1.6,
+                "items": [
+                    {"text": "Flow charts", "size": 3, "value": 10, "value_bet": 3,
+                     "tokens": 2_000_000, "done_day": TODAY},
+                    {"text": "Unscored", "size": 1, "value": null, "value_bet": 1, "tokens": 450_000}
+                ]
+            })
+        };
+        b.apply(&note_ev(
+            &bot,
+            "flow",
+            "flow/1",
+            "2026-10-19",
+            "taskbot",
+            NOW - 1,
+            &d(json!(2.5)),
+            &[],
+        ));
+        b.apply(&note_ev(
+            &bot,
+            "flow",
+            "flow/1",
+            TODAY,
+            "taskbot",
+            NOW,
+            &d(Value::Null),
+            &[],
+        ));
+        b.apply(&note_ev(
+            &bot,
+            "flow",
+            "flow/1",
+            "2026-10-20",
+            "mac",
+            NOW,
+            &d(json!(9)),
+            &[],
+        ));
+        let row = days(&b, "flow")
+            .into_iter()
+            .find(|r| r.day == TODAY)
+            .unwrap();
+        let n = note(&b, b.note(&row.id).unwrap(), "", &name, NOW);
+        assert_eq!(n.chart_days, vec!["2026-10-19", "2026-10-20", TODAY]);
+        let titles: Vec<&str> = n.charts.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Value per M tokens",
+                "Value per size point",
+                "Size per M tokens"
+            ]
+        );
+        assert_eq!(n.charts[0].unit, ControlUnit::Ratio);
+        // 10-20 is the other source's; today's value is null: gaps.
+        assert_eq!(n.charts[0].series[0].points, vec![Some(2.5), None, None]);
+        assert_eq!(
+            n.charts[1].series[0].points,
+            vec![Some(2.75), None, Some(2.75)]
+        );
+        assert!(n.strip.is_empty() && n.gauges.is_empty());
+        assert_eq!(n.details_json, None);
+        assert_eq!(n.tables.len(), 2);
+        assert_eq!(n.tables[1].title, "totals");
+        assert_eq!(
+            n.tables[1].rows[0].cells,
+            ["14", "4", "11", "2.5M", "-", "2.8", "1.6"].map(String::from)
+        );
+        let cells: Vec<Vec<&str>> = n.tables[0]
+            .rows
+            .iter()
+            .map(|r| r.cells.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            cells,
+            vec![
+                vec!["Flow charts", "3", "10 (bet 3)", "2.0M", "3.3", "1.5"],
+                vec!["Unscored", "1", "- (bet 1)", "450k", "-", "2.2"],
+            ]
+        );
+    }
+
+    #[test]
     fn votes_go_live_and_only_where_allowed() {
         let mut e = crate::tests::engine();
         let me = e.me();
@@ -1366,6 +1494,8 @@ mod tests {
         );
         assert_eq!(control_value_label(42.0, ControlUnit::Pct), "42%");
         assert_eq!(control_value_label(3.0, ControlUnit::Count), "3");
+        assert_eq!(control_value_label(0.03449, ControlUnit::Ratio), "0.034");
+        assert_eq!(control_value_label(12.4, ControlUnit::Ratio), "12");
         assert_eq!(age(NOW - 59, NOW), "0m");
         assert_eq!(age(NOW - 3 * 86_400, NOW), "3d");
     }
