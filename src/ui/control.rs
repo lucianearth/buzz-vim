@@ -4,7 +4,8 @@
 //! 14-day sparkline of its key metric) and the newest hooks note's gauges
 //! (value, baseline, delta). Behind a tile: the topic's days, and one note: its summary, images, request (actions,
 //! votes, status), and its details. hooks/1 details get trend charts with
-//! the baseline as a reference line and the seat / agent-type tables; any
+//! the baseline as a reference line and the seat / agent-type tables;
+//! flow/1 gets its three rates stacked on one day axis and its items; any
 //! other schema shows its JSON.
 //!
 //! A note is taller than the screen, so it is drawn into a buffer of its
@@ -636,6 +637,8 @@ enum Piece {
     Lines(Vec<Line<'static>>),
     /// Trend charts, side by side when there's room: (days, charts).
     Charts(Vec<String>, Vec<control::Chart>),
+    /// Trend charts stacked one under another on the same days.
+    Stacked(Vec<String>, Vec<control::Chart>),
     /// hooks gauges, as on the overview.
     Gauges(Vec<Gauge>),
     /// An image: url, (w, h) if known.
@@ -721,6 +724,19 @@ fn draw_note(
             pieces.push(Piece::Charts(days, charts));
             pieces.push(Piece::Lines(hooks_tables(d, inner)));
         }
+        (Ok(d), Some("flow/1")) => {
+            let source = n.source.clone().unwrap_or_default();
+            let (days, charts) = control::flow_charts(&app.control, &source, n);
+            pieces.push(Piece::Lines(vec![
+                Line::styled(
+                    "charts: one point per day (•) from this source's flow notes, a missing day or value is a gap",
+                    theme::faint(),
+                ),
+                Line::raw(""),
+            ]));
+            pieces.push(Piece::Stacked(days, charts));
+            pieces.push(Piece::Lines(flow_table(d, inner)));
+        }
         (Ok(d), schema) => {
             let mut l = vec![Line::styled(
                 format!("details ({}, shown as JSON)", schema.unwrap_or("no schema")),
@@ -746,6 +762,7 @@ fn draw_note(
         match p {
             Piece::Lines(l) => l.len().min(MAX_ROWS as usize) as u16,
             Piece::Charts(_, c) => (c.len() as u16).div_ceil(cols) * CHART_ROWS + 1,
+            Piece::Stacked(_, c) => c.len() as u16 * CHART_ROWS + 1,
             Piece::Gauges(g) => {
                 (g.len() as u16).div_ceil(grid(g.len(), w, GAUGE_MIN).0) * GAUGE_ROWS + 1
             }
@@ -784,6 +801,12 @@ fn draw_note(
                     let i = i as u16;
                     let cr =
                         Rect::new((i % cols) * cw, y + (i / cols) * CHART_ROWS, cw, CHART_ROWS);
+                    render_chart(c, days, cr, &mut buf);
+                }
+            }
+            Piece::Stacked(days, charts) => {
+                for (i, c) in charts.iter().enumerate() {
+                    let cr = Rect::new(0, y + i as u16 * CHART_ROWS, w, CHART_ROWS);
                     render_chart(c, days, cr, &mut buf);
                 }
             }
@@ -1241,6 +1264,65 @@ fn hooks_tables(d: &Value, width: usize) -> Vec<Line<'static>> {
             num(&d["seats_read"]),
             num(&d["seats_not_checked"]),
             num(&d["ramp_after_handoff_n"]),
+        ),
+        theme::faint(),
+    ));
+    out
+}
+
+/// A flow/1 note's items: what was done, its size, value (and bet), the
+/// tokens it took and its own rates.
+fn flow_table(d: &Value, width: usize) -> Vec<Line<'static>> {
+    let items = control::flow_items(d);
+    let mut out = vec![];
+    if items.is_empty() {
+        out.push(Line::styled("no items in this note", theme::faint()));
+        out.push(Line::raw(""));
+    } else {
+        let rows = items
+            .into_iter()
+            .map(|i| {
+                (
+                    vec![
+                        i.text,
+                        i.size,
+                        i.value,
+                        i.tokens,
+                        i.value_per_size,
+                        i.size_per_mtok,
+                    ],
+                    None,
+                )
+            })
+            .collect();
+        out.extend(table(
+            "items, newest first (value: the bet in brackets when it differs)",
+            &["item", "size", "value", "tokens", "value/size", "size/Mtok"],
+            rows,
+            width,
+        ));
+    }
+    let n = |k: &str| match d[k].as_f64() {
+        Some(v) if k == "tokens" => control::short_tokens(v),
+        Some(v) => control::value_label(v, control::Unit::Count),
+        None => "-".into(),
+    };
+    let r = |k: &str| {
+        d[k].as_f64().map_or_else(
+            || "-".into(),
+            |v| control::value_label(v, control::Unit::Ratio),
+        )
+    };
+    out.push(Line::styled(
+        format!(
+            "window {} days  ·  size {}  ·  value {}  ·  tokens {}  ·  value/Mtok {}  ·  value/size {}  ·  size/Mtok {}",
+            n("window_days"),
+            n("points"),
+            n("value"),
+            n("tokens"),
+            r("value_per_mtok"),
+            r("value_per_size"),
+            r("size_per_mtok"),
         ),
         theme::faint(),
     ));
@@ -1877,6 +1959,106 @@ mod tests {
         assert_eq!(corners.len(), 2, "{corners:?}\n{s}");
     }
 
+    fn flow(vpm: f64, vps: Option<f64>, spm: f64) -> serde_json::Value {
+        json!({
+            "window_days": 14,
+            "items": [
+                {"channel": CH, "item": "ab12cd34", "text": "Flow charts in the Control tab",
+                 "size": 3, "value": 10, "value_bet": 3, "tokens": 2000000, "done_day": "2026-12-02"},
+                {"channel": CH, "item": "0f0f0f0f", "text": "Fix the draft per thread",
+                 "size": 1, "value": 1, "value_bet": 1, "tokens": 450000, "done_day": "2026-12-01"},
+                {"channel": CH, "item": "deadbeef", "text": "Unscored yet",
+                 "size": 10, "value": null, "value_bet": 30, "tokens": "lots", "done_day": "2026-11-30"}
+            ],
+            "points": 14, "value": 11, "tokens": 2450000,
+            "value_per_size": vps, "size_per_mtok": spm, "value_per_mtok": vpm
+        })
+    }
+
+    /// An app with flow/1 notes on four of five days (12-01 missing), the
+    /// newest note open.
+    fn flow_app() -> App {
+        let me = Keys::generate();
+        let mut app = App::new(me.public_key().to_hex(), None);
+        app.control.loaded = true;
+        app.control_today = Some("2026-12-02".into());
+        let k = Keys::generate();
+        for (day, vpm, vps, spm) in [
+            ("2026-11-28", 2.0, Some(0.8), 2.5),
+            ("2026-11-29", 3.5, None, 3.0),
+            ("2026-11-30", 1.2, Some(0.6), 2.0),
+            ("2026-12-02", 4.5, Some(0.79), 5.7),
+        ] {
+            app.control.apply(&note(
+                &k,
+                "flow",
+                "flow/1",
+                day,
+                &flow(vpm, vps, spm),
+                vec![],
+            ));
+        }
+        // flow is the fifth tile, after the four known topics.
+        key(&mut app, KeyCode::Char('C'));
+        for _ in 0..4 {
+            key(&mut app, KeyCode::Char('j'));
+        }
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Enter);
+        app
+    }
+
+    #[test]
+    fn a_flow_note_stacks_three_charts_and_lists_items() {
+        let mut app = flow_app();
+        assert!(app.control_note.is_some());
+        // Wide enough that hooks would put two charts side by side.
+        let s = screen(&mut app, 140, 80);
+        let lines: Vec<&str> = s.lines().collect();
+        let row = |t: &str| {
+            lines
+                .iter()
+                .position(|l| l.contains(t))
+                .unwrap_or_else(|| panic!("missing {t:?}:\n{s}"))
+        };
+        let (a, b, c) = (
+            row("Value per M tokens"),
+            row("Value per size point"),
+            row("Size per M tokens"),
+        );
+        assert!(a < b && b < c, "{s}");
+        assert_eq!((b - a, c - b), (10, 10), "stacked, one chart each:\n{s}");
+        assert!(lines[a].contains("value/Mtok 4.5"), "{s}");
+        // One shared day axis: every chart's corner in one column.
+        let mut corners: Vec<usize> = lines[a..]
+            .iter()
+            .filter_map(|l| l.chars().position(|ch| ch == '└'))
+            .collect();
+        assert_eq!(corners.len(), 3, "{s}");
+        corners.dedup();
+        assert_eq!(corners.len(), 1, "{s}");
+        for want in [
+            "Flow charts in the Control tab",
+            "10 (bet 3)",
+            "2.0M",
+            "3.3",
+            "1.5",
+            "Unscored yet",
+            "- (bet 30)",
+            "value/Mtok 4.5",
+        ] {
+            assert!(s.contains(want), "missing {want:?}:\n{s}");
+        }
+        let item = lines.iter().find(|l| l.contains("Unscored yet")).unwrap();
+        assert!(item.contains("10  ") && item.contains(" -"), "{item}");
+        // The flow tile's sparkline is value per M tokens: 4.5 on 12-02,
+        // after a gap on 12-01.
+        key(&mut app, KeyCode::Esc);
+        key(&mut app, KeyCode::Esc);
+        let s = screen(&mut app, 140, 40);
+        assert!(s.contains("✓ flow") && s.contains("·█ 4.5"), "{s}");
+    }
+
     /// The Control view's screens as plain text (BUZZ_VIM_SHOT=<dir>).
     #[test]
     fn shot_control() {
@@ -1902,5 +2084,7 @@ mod tests {
             screen(&mut app, 120, 120),
         )
         .unwrap();
+        let mut app = flow_app();
+        std::fs::write(format!("{dir}/control-flow.txt"), screen(&mut app, 120, 50)).unwrap();
     }
 }
