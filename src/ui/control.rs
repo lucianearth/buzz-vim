@@ -1271,59 +1271,59 @@ fn hooks_tables(d: &Value, width: usize) -> Vec<Line<'static>> {
 }
 
 /// A flow/1 note's items: what was done, its size, value (and bet), the
-/// tokens it took and its own rates.
+/// tokens it took and its own rates; then the note's totals. The text is
+/// cut to the room the number columns leave, so they stay on screen.
 fn flow_table(d: &Value, width: usize) -> Vec<Line<'static>> {
+    const HEAD: [&str; 6] = ["item", "size", "value", "tokens", "value/size", "size/Mtok"];
     let items = control::flow_items(d);
     let mut out = vec![];
     if items.is_empty() {
         out.push(Line::styled("no items in this note", theme::faint()));
         out.push(Line::raw(""));
     } else {
-        let rows = items
+        let mut rows: Vec<Vec<String>> = items
             .into_iter()
             .map(|i| {
-                (
-                    vec![
-                        i.text,
-                        i.size,
-                        i.value,
-                        i.tokens,
-                        i.value_per_size,
-                        i.size_per_mtok,
-                    ],
-                    None,
-                )
+                vec![
+                    i.text,
+                    i.size,
+                    i.value,
+                    i.tokens,
+                    i.value_per_size,
+                    i.size_per_mtok,
+                ]
             })
             .collect();
+        let numbers: usize = (1..HEAD.len())
+            .map(|c| {
+                rows.iter()
+                    .map(|r| r[c].width())
+                    .chain([HEAD[c].width()])
+                    .max()
+                    .unwrap_or(0)
+                    + 2
+            })
+            .sum();
+        // clip() keeps one column for its "…".
+        let room = width.saturating_sub(numbers + 1).max(12);
+        for r in &mut rows {
+            if r[0].width() > room {
+                r[0] = clip(&r[0], room);
+            }
+        }
         out.extend(table(
             "items, newest first (value: the bet in brackets when it differs)",
-            &["item", "size", "value", "tokens", "value/size", "size/Mtok"],
-            rows,
+            &HEAD,
+            rows.into_iter().map(|r| (r, None)).collect(),
             width,
         ));
     }
-    let n = |k: &str| match d[k].as_f64() {
-        Some(v) if k == "tokens" => control::short_tokens(v),
-        Some(v) => control::value_label(v, control::Unit::Count),
-        None => "-".into(),
-    };
-    let r = |k: &str| {
-        d[k].as_f64().map_or_else(
-            || "-".into(),
-            |v| control::value_label(v, control::Unit::Ratio),
-        )
-    };
+    let totals: Vec<String> = control::flow_totals(d)
+        .into_iter()
+        .map(|(k, v)| format!("{k} {v}"))
+        .collect();
     out.push(Line::styled(
-        format!(
-            "window {} days  ·  size {}  ·  value {}  ·  tokens {}  ·  value/Mtok {}  ·  value/size {}  ·  size/Mtok {}",
-            n("window_days"),
-            n("points"),
-            n("value"),
-            n("tokens"),
-            r("value_per_mtok"),
-            r("value_per_size"),
-            r("size_per_mtok"),
-        ),
+        clip(&totals.join("  ·  "), width),
         theme::faint(),
     ));
     out
@@ -1965,7 +1965,7 @@ mod tests {
             "items": [
                 {"channel": CH, "item": "ab12cd34", "text": "Flow charts in the Control tab",
                  "size": 3, "value": 10, "value_bet": 3, "tokens": 2000000, "done_day": "2026-12-02"},
-                {"channel": CH, "item": "0f0f0f0f", "text": "Fix the draft per thread",
+                {"channel": CH, "item": "0f0f0f0f", "text": "A long item text that runs well past what an eighty column screen leaves for it",
                  "size": 1, "value": 1, "value_bet": 1, "tokens": 450000, "done_day": "2026-12-01"},
                 {"channel": CH, "item": "deadbeef", "text": "Unscored yet",
                  "size": 10, "value": null, "value_bet": 30, "tokens": "lots", "done_day": "2026-11-30"}
@@ -2045,12 +2045,22 @@ mod tests {
             "1.5",
             "Unscored yet",
             "- (bet 30)",
+            "A long item text that runs well past",
             "value/Mtok 4.5",
         ] {
             assert!(s.contains(want), "missing {want:?}:\n{s}");
         }
         let item = lines.iter().find(|l| l.contains("Unscored yet")).unwrap();
         assert!(item.contains("10  ") && item.contains(" -"), "{item}");
+        // At 80 columns a long item text is cut, not the numbers.
+        let s = screen(&mut app, 80, 80);
+        let row = s
+            .lines()
+            .find(|l| l.contains("Flow charts in the"))
+            .unwrap_or_else(|| panic!("{s}"));
+        assert!(row.contains("10 (bet 3)") && row.contains("1.5"), "{s}");
+        let row = s.lines().find(|l| l.contains("A long item")).unwrap();
+        assert!(row.contains('…') && row.contains("2.2"), "{row}");
         // The flow tile's sparkline is value per M tokens: 4.5 on 12-02,
         // after a gap on 12-01.
         key(&mut app, KeyCode::Esc);
@@ -2085,6 +2095,6 @@ mod tests {
         )
         .unwrap();
         let mut app = flow_app();
-        std::fs::write(format!("{dir}/control-flow.txt"), screen(&mut app, 120, 50)).unwrap();
+        std::fs::write(format!("{dir}/control-flow.txt"), screen(&mut app, 120, 54)).unwrap();
     }
 }

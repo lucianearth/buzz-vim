@@ -638,11 +638,15 @@ fn flow_tables(d: &Value) -> Vec<ControlTable> {
             ],
         })
         .collect();
-    vec![table(
-        "items, newest first (value: the bet in brackets when it differs)",
-        &["item", "size", "value", "tokens", "value/size", "size/Mtok"],
-        rows,
-    )]
+    let (head, cells): (Vec<&str>, Vec<String>) = control::flow_totals(d).into_iter().unzip();
+    vec![
+        table(
+            "items, newest first (value: the bet in brackets when it differs)",
+            &["item", "size", "value", "tokens", "value/size", "size/Mtok"],
+            rows,
+        ),
+        table("totals", &head, vec![ControlRow { hot: None, cells }]),
+    ]
     .into_iter()
     .filter(|t| !t.rows.is_empty())
     .collect()
@@ -1338,7 +1342,12 @@ mod tests {
         );
         assert!(n.strip.is_empty() && n.gauges.is_empty());
         assert_eq!(n.details_json, None);
-        assert_eq!(n.tables.len(), 1);
+        assert_eq!(n.tables.len(), 2);
+        assert_eq!(n.tables[1].title, "totals");
+        assert_eq!(
+            n.tables[1].rows[0].cells,
+            ["14", "4", "11", "2.5M", "-", "2.8", "1.6"].map(String::from)
+        );
         let cells: Vec<Vec<&str>> = n.tables[0]
             .rows
             .iter()

@@ -845,15 +845,25 @@ pub fn value_label(v: f64, unit: Unit) -> String {
     }
 }
 
-/// A number to 2 significant digits: 0.034, 1.2, 12, 1200.
+/// A number to 2 significant digits: 0.034, 1.2, 12, 120, then 1.2k
+/// 12k 1.2M and 1.2e-4 below 0.001, so an axis label stays short.
 fn two_digits(v: f64) -> String {
-    if v == 0.0 || !v.is_finite() {
-        return format!("{v:.0}");
+    if !v.is_finite() {
+        return "-".into();
+    }
+    if v == 0.0 {
+        return "0".into();
     }
     let mag = |x: f64| x.abs().log10().floor() as i32;
+    if v.abs() < 1e-3 {
+        return format!("{v:.1e}");
+    }
     let p = 10f64.powi(mag(v) - 1);
     let r = (v / p).round() * p;
-    let decimals = (1 - mag(r)).clamp(0, 6) as usize;
+    if r.abs() >= 1e3 {
+        return short_tokens(r);
+    }
+    let decimals = (1 - mag(r)).clamp(0, 3) as usize;
     format!("{r:.decimals$}")
 }
 
@@ -897,6 +907,23 @@ pub fn bet_label(value: Option<f64>, bet: Option<f64>) -> String {
         }
         _ => points_label(value),
     }
+}
+
+/// A flow/1 note's totals as (label, value): the window, size and value
+/// points, tokens and the three rates; "-" where the details lack one.
+pub fn flow_totals(d: &Value) -> Vec<(&'static str, String)> {
+    let num = |k: &str, f: &dyn Fn(f64) -> String| d[k].as_f64().map_or_else(|| "-".into(), f);
+    let count = |v| value_label(v, Unit::Count);
+    let ratio = |v| value_label(v, Unit::Ratio);
+    vec![
+        ("window days", num("window_days", &count)),
+        ("size", num("points", &count)),
+        ("value", num("value", &count)),
+        ("tokens", num("tokens", &short_tokens)),
+        ("value/Mtok", num("value_per_mtok", &ratio)),
+        ("value/size", num("value_per_size", &ratio)),
+        ("size/Mtok", num("size_per_mtok", &ratio)),
+    ]
 }
 
 /// A flow/1 note's items, newest first as written, at most FLOW_ITEMS_MAX.
@@ -2352,6 +2379,10 @@ mod tests {
             (it[4].value_per_size.as_str(), it[4].size_per_mtok.as_str()),
             ("-", "0")
         );
+        let t = flow_totals(&json!({"window_days": 14, "points": 4, "tokens": 2450000,
+            "value": "11", "value_per_mtok": 4.49, "value_per_size": null}));
+        let got: Vec<&str> = t.iter().map(|(_, v)| v.as_str()).collect();
+        assert_eq!(got, ["14", "4", "-", "2.5M", "4.5", "-", "-"]);
         let many: Vec<Value> = (0..70).map(|i| json!({"text": format!("{i}")})).collect();
         assert_eq!(flow_items(&json!({ "items": many })).len(), FLOW_ITEMS_MAX);
         // Two significant digits.
@@ -2362,8 +2393,13 @@ mod tests {
             (2.46, "2.5"),
             (9.96, "10"),
             (12.4, "12"),
-            (1234.0, "1200"),
-            (-3.14, "-3.1"),
+            (1234.0, "1.2k"),
+            (-3.24, "-3.2"),
+            (-0.0, "0"),
+            (0.000123, "1.2e-4"),
+            (12345.0, "12k"),
+            (2.5e6, "2.5M"),
+            (f64::INFINITY, "-"),
         ] {
             assert_eq!(value_label(v, Unit::Ratio), want, "{v}");
         }
