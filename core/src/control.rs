@@ -592,6 +592,9 @@ pub enum Unit {
     Pct,
     /// A plain count (runs, problems, events, notes).
     Count,
+    /// A rate with no unit of its own (value per M tokens): 2 significant
+    /// digits.
+    Ratio,
 }
 
 /// A trend chart: x = day, one series per entry.
@@ -637,6 +640,25 @@ pub const HOOKS_TRENDS: &[Trend] = &[
     ),
 ];
 
+/// The flow/1 rates, stacked top to bottom on one day axis.
+pub const FLOW_TRENDS: &[Trend] = &[
+    (
+        "Value per M tokens",
+        Unit::Ratio,
+        &[("value_per_mtok", "value/Mtok")],
+    ),
+    (
+        "Value per size point",
+        Unit::Ratio,
+        &[("value_per_size", "value/size")],
+    ),
+    (
+        "Size per M tokens",
+        Unit::Ratio,
+        &[("size_per_mtok", "size/Mtok")],
+    ),
+];
+
 /// The 2026-10-19 report's flag: a recommended reset this far off its
 /// threshold is flagged, and a hooks metric this much worse than its
 /// baseline is drawn as a flag.
@@ -666,21 +688,36 @@ pub fn chart_days(notes: &[&Note]) -> Vec<String> {
     }
 }
 
-/// hooks/1 trend charts for one source, from the notes that count. The
-/// baselines come from `current` (the note on screen).
-pub fn hooks_charts(board: &Board, source: &str, current: &Note) -> (Vec<String>, Vec<Chart>) {
+/// One source's notes that count in `current`'s topic with `schema`: its
+/// chart days, and each day's details.
+fn schema_days<'a>(
+    board: &'a Board,
+    source: &str,
+    current: &Note,
+    schema: &str,
+) -> (Vec<String>, HashMap<&'a str, &'a Value>) {
     let notes: Vec<&Note> = board
         .days(&current.topic)
         .into_iter()
-        .filter(|n| n.source.as_deref() == Some(source) && n.schema.as_deref() == Some("hooks/1"))
+        .filter(|n| n.source.as_deref() == Some(source) && n.schema.as_deref() == Some(schema))
         .collect();
-    let days = chart_days(&notes);
-    let by_day: HashMap<&str, &Value> = notes
+    let by_day = notes
         .iter()
         .filter_map(|n| Some((n.day.as_deref()?, n.details.as_ref().ok()?)))
         .collect();
-    let base = current.details.as_ref().ok().map(|d| &d["baseline"]);
-    let mut charts: Vec<Chart> = HOOKS_TRENDS
+    (chart_days(&notes), by_day)
+}
+
+/// The flat charts of `trends`, a point per day from each day's details
+/// (a missing day or a missing or non-number value is a gap); baselines
+/// from `base[key]` when given.
+fn flat_charts(
+    trends: &[Trend],
+    days: &[String],
+    by_day: &HashMap<&str, &Value>,
+    base: Option<&Value>,
+) -> Vec<Chart> {
+    trends
         .iter()
         .map(|(title, unit, keys)| Chart {
             title: title.to_string(),
@@ -697,7 +734,15 @@ pub fn hooks_charts(board: &Board, source: &str, current: &Note) -> (Vec<String>
                 })
                 .collect(),
         })
-        .collect();
+        .collect()
+}
+
+/// hooks/1 trend charts for one source, from the notes that count. The
+/// baselines come from `current` (the note on screen).
+pub fn hooks_charts(board: &Board, source: &str, current: &Note) -> (Vec<String>, Vec<Chart>) {
+    let (days, by_day) = schema_days(board, source, current, "hooks/1");
+    let base = current.details.as_ref().ok().map(|d| &d["baseline"]);
+    let mut charts = flat_charts(HOOKS_TRENDS, &days, &by_day, base);
     // Reset vs threshold: each whole-type row's recommended reset, with its
     // threshold as the reference line.
     let types: BTreeSet<String> = current
@@ -796,7 +841,106 @@ pub fn value_label(v: f64, unit: Unit) -> String {
         Unit::Pct => format!("{v:.0}%"),
         Unit::Count if v.fract() == 0.0 => format!("{v:.0}"),
         Unit::Count => format!("{v:.1}"),
+        Unit::Ratio => two_digits(v),
     }
+}
+
+/// A number to 2 significant digits: 0.034, 1.2, 12, 1200.
+fn two_digits(v: f64) -> String {
+    if v == 0.0 || !v.is_finite() {
+        return format!("{v:.0}");
+    }
+    let mag = |x: f64| x.abs().log10().floor() as i32;
+    let p = 10f64.powi(mag(v) - 1);
+    let r = (v / p).round() * p;
+    let decimals = (1 - mag(r)).clamp(0, 6) as usize;
+    format!("{r:.decimals$}")
+}
+
+// ---------- flow/1 ----------
+
+/// flow/1 trend charts for one source, from the notes that count: value
+/// per M tokens, value per size point, size per M tokens. No baselines.
+pub fn flow_charts(board: &Board, source: &str, current: &Note) -> (Vec<String>, Vec<Chart>) {
+    let (days, by_day) = schema_days(board, source, current, "flow/1");
+    let charts = flat_charts(FLOW_TRENDS, &days, &by_day, None);
+    (days, charts)
+}
+
+/// The most items a flow/1 note lists, and the longest item text.
+pub const FLOW_ITEMS_MAX: usize = 60;
+pub const FLOW_TEXT_MAX: usize = 80;
+
+/// One flow/1 item as the table shows it; "-" where the details lack it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowItem {
+    pub text: String,
+    pub size: String,
+    /// The value, with the bet in brackets when it differs: `10 (bet 3)`.
+    pub value: String,
+    pub tokens: String,
+    pub value_per_size: String,
+    pub size_per_mtok: String,
+}
+
+/// A size or value point as people read it; "-" when it isn't a number.
+fn points_label(v: Option<f64>) -> String {
+    v.map_or_else(|| "-".into(), |v| value_label(v, Unit::Count))
+}
+
+/// The value with its bet in brackets when the bet differs (`10 (bet 3)`,
+/// `- (bet 3)` before the value is scored); "-" when neither is known.
+pub fn bet_label(value: Option<f64>, bet: Option<f64>) -> String {
+    match bet {
+        Some(b) if value != Some(b) => {
+            format!("{} (bet {})", points_label(value), points_label(Some(b)))
+        }
+        _ => points_label(value),
+    }
+}
+
+/// A flow/1 note's items, newest first as written, at most FLOW_ITEMS_MAX.
+/// A missing or mistyped field reads "-"; a per-item rate needs both
+/// sides and a nonzero divisor.
+pub fn flow_items(details: &Value) -> Vec<FlowItem> {
+    let Some(items) = details["items"].as_array() else {
+        return vec![];
+    };
+    items
+        .iter()
+        .take(FLOW_ITEMS_MAX)
+        .map(|it| {
+            let size = it["size"].as_f64();
+            let value = it["value"].as_f64();
+            let tokens = it["tokens"].as_f64();
+            let ratio = |a: Option<f64>, b: Option<f64>| match (a, b) {
+                (Some(a), Some(b)) if b != 0.0 => value_label(a / b, Unit::Ratio),
+                _ => "-".into(),
+            };
+            let text = match it["text"].as_str() {
+                Some(t) if !t.trim().is_empty() => {
+                    // One line: a newline or tab mustn't break the table.
+                    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if t.chars().count() > FLOW_TEXT_MAX {
+                        let mut c: String = t.chars().take(FLOW_TEXT_MAX - 1).collect();
+                        c.push('…');
+                        c
+                    } else {
+                        t
+                    }
+                }
+                _ => "-".into(),
+            };
+            FlowItem {
+                text,
+                size: points_label(size),
+                value: bet_label(value, it["value_bet"].as_f64()),
+                tokens: tokens.map_or_else(|| "-".into(), short_tokens),
+                value_per_size: ratio(value, size),
+                size_per_mtok: ratio(size, tokens.map(|t| t / 1e6)),
+            }
+        })
+        .collect()
 }
 
 // ---------- the overview ----------
@@ -848,7 +992,8 @@ pub struct KeyMetric {
 
 /// Each schema's key metric: hooks cost per useful call; converge held
 /// runs (the runs that wait on a human); fleet-audit problems; upgrade has
-/// no one number, so its events. Anything else: notes that day.
+/// no one number, so its events; flow value per M tokens. Anything else:
+/// notes that day.
 pub fn key_metric(schema: Option<&str>) -> KeyMetric {
     let (key, label, unit, mean) = match schema {
         Some("hooks/1") => (
@@ -860,6 +1005,7 @@ pub fn key_metric(schema: Option<&str>) -> KeyMetric {
         Some("converge/1") => (Some("held_n"), "held", Unit::Count, false),
         Some("fleet-audit/1") => (Some("problems_n"), "problems", Unit::Count, false),
         Some("upgrade/1") => (Some("events_n"), "events", Unit::Count, false),
+        Some("flow/1") => (Some("value_per_mtok"), "value/Mtok", Unit::Ratio, true),
         _ => (None, "notes", Unit::Count, false),
     };
     KeyMetric {
@@ -1975,6 +2121,252 @@ mod tests {
         assert_eq!(g[5].baseline, Some(250000.0));
         assert_eq!(g[5].tone, Tone::Flag);
         assert_eq!(g[5].spark[13], Some(161000.0));
+    }
+
+    fn flow_note(keys: &Keys, day: &str, source: &str, at: u64, d: &Value) -> Event {
+        let content = format!("Flow for {day}.\n\n{DETAILS_FENCE}\n{d:#}\n```");
+        let tags: &[&[&str]] = &[
+            &["h", CH],
+            &[TAG_TOPIC, "flow"],
+            &[TAG_SCHEMA, "flow/1"],
+            &[TAG_DAY, day],
+            &[TAG_SOURCE, source],
+        ];
+        ev(keys, 9, &content, tags, at)
+    }
+
+    fn flow(vpm: Value, vps: Value, spm: Value) -> Value {
+        json!({
+            "window_days": 14,
+            "items": [],
+            "points": 13, "value": 13, "tokens": 4200000,
+            "value_per_size": vps, "size_per_mtok": spm, "value_per_mtok": vpm
+        })
+    }
+
+    #[test]
+    fn flow_charts_stack_three_rates_with_gaps_and_nulls() {
+        let k = Keys::generate();
+        let mut b = Board::new(CH);
+        // 11-28, 11-29 (value_per_size null), no 11-30, 12-01 (a string
+        // where a number belongs), 12-02.
+        b.apply(&flow_note(
+            &k,
+            "2026-11-28",
+            "taskbot",
+            1,
+            &flow(json!(3.1), json!(1.0), json!(3.1)),
+        ));
+        b.apply(&flow_note(
+            &k,
+            "2026-11-29",
+            "taskbot",
+            1,
+            &flow(json!(2.0), Value::Null, json!(0.5)),
+        ));
+        b.apply(&flow_note(
+            &k,
+            "2026-12-01",
+            "taskbot",
+            1,
+            &flow(json!("7"), json!(1.5), json!(2)),
+        ));
+        b.apply(&flow_note(
+            &k,
+            "2026-12-02",
+            "taskbot",
+            1,
+            &flow(json!(4), json!(2), json!(2)),
+        ));
+        // Superseded the same day: the newer note counts.
+        b.apply(&flow_note(
+            &k,
+            "2026-12-02",
+            "taskbot",
+            9,
+            &flow(json!(5), json!(2.5), json!(2)),
+        ));
+        // Another source doesn't fill this one's gap or move its range.
+        b.apply(&flow_note(
+            &k,
+            "2026-11-30",
+            "mac",
+            1,
+            &flow(json!(99), json!(99), json!(99)),
+        ));
+        b.apply(&flow_note(
+            &k,
+            "2026-12-03",
+            "mac",
+            1,
+            &flow(json!(99), json!(99), json!(99)),
+        ));
+        // A hooks/1 note in the same topic and source is not flow.
+        b.apply(&ev(
+            &k,
+            9,
+            &format!(
+                "x\n\n{DETAILS_FENCE}\n{}\n```",
+                json!({"value_per_mtok": 50})
+            ),
+            &[
+                &["h", CH],
+                &[TAG_TOPIC, "flow"],
+                &[TAG_SCHEMA, "hooks/1"],
+                &[TAG_DAY, "2026-11-27"],
+                &[TAG_SOURCE, "taskbot"],
+            ],
+            1,
+        ));
+        let cur = b
+            .days("flow")
+            .into_iter()
+            .find(|n| {
+                n.source.as_deref() == Some("taskbot") && n.schema.as_deref() == Some("flow/1")
+            })
+            .unwrap()
+            .clone();
+        assert_eq!(cur.day.as_deref(), Some("2026-12-02"));
+        let (days, charts) = flow_charts(&b, "taskbot", &cur);
+        assert_eq!(days, day_range("2026-11-28", "2026-12-02"));
+        let titles: Vec<&str> = charts.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Value per M tokens",
+                "Value per size point",
+                "Size per M tokens"
+            ]
+        );
+        assert!(
+            charts
+                .iter()
+                .all(|c| c.unit == Unit::Ratio && c.series.len() == 1)
+        );
+        assert!(charts.iter().all(|c| c.series[0].baseline.is_none()));
+        assert_eq!(
+            charts[0].series[0].points,
+            vec![Some(3.1), Some(2.0), None, None, Some(5.0)]
+        );
+        assert_eq!(
+            charts[1].series[0].points,
+            vec![Some(1.0), None, None, Some(1.5), Some(2.5)]
+        );
+        assert_eq!(
+            charts[2].series[0].points,
+            vec![Some(3.1), Some(0.5), None, Some(2.0), Some(2.0)]
+        );
+        assert_eq!(
+            charts[1].series[0].segments(),
+            vec![vec![(0.0, 1.0)], vec![(3.0, 1.5), (4.0, 2.5)]]
+        );
+        // Unreadable details on a day: a gap in every chart, no panic.
+        let mut b2 = Board::new(CH);
+        b2.apply(&ev(
+            &k,
+            9,
+            &format!("broken\n\n{DETAILS_FENCE}\n{{not json\n```"),
+            &[
+                &["h", CH],
+                &[TAG_TOPIC, "flow"],
+                &[TAG_SCHEMA, "flow/1"],
+                &[TAG_DAY, "2026-12-01"],
+                &[TAG_SOURCE, "taskbot"],
+            ],
+            1,
+        ));
+        b2.apply(&flow_note(
+            &k,
+            "2026-12-02",
+            "taskbot",
+            1,
+            &json!({"items": "nope"}),
+        ));
+        let cur = b2.days("flow")[0].clone();
+        let (days, charts) = flow_charts(&b2, "taskbot", &cur);
+        assert_eq!(days.len(), 2);
+        assert!(
+            charts
+                .iter()
+                .all(|c| c.series[0].points == vec![None, None])
+        );
+        assert!(flow_items(cur.details.as_ref().unwrap()).is_empty());
+        // The flow tile's sparkline is value per M tokens.
+        let m = key_metric(Some("flow/1"));
+        assert_eq!((m.key, m.unit), (Some("value_per_mtok"), Unit::Ratio));
+    }
+
+    #[test]
+    fn flow_items_bet_label_and_rates() {
+        assert_eq!(bet_label(Some(10.0), Some(3.0)), "10 (bet 3)");
+        assert_eq!(bet_label(Some(10.0), Some(10.0)), "10");
+        assert_eq!(bet_label(Some(10.0), None), "10");
+        assert_eq!(bet_label(None, Some(3.0)), "- (bet 3)");
+        assert_eq!(bet_label(None, None), "-");
+        let long = "x".repeat(200);
+        let d = json!({"items": [
+            {"channel": "c", "item": "ab12cd34", "text": "Flow charts in the Control tab",
+             "size": 3, "value": 10, "value_bet": 3, "tokens": 2000000, "done_day": "2026-12-02"},
+            {"text": "line one\nline two", "size": 1, "value": 1, "value_bet": 1, "tokens": 0},
+            {"text": long, "size": null, "value": null, "value_bet": null, "tokens": null},
+            {"text": 5, "size": "3", "value": true, "value_bet": "big", "tokens": "many"},
+            {"size": 0, "value": 3, "tokens": 500000},
+            "not an object"
+        ]});
+        let it = flow_items(&d);
+        assert_eq!(it.len(), 6);
+        assert_eq!(
+            it[0],
+            FlowItem {
+                text: "Flow charts in the Control tab".into(),
+                size: "3".into(),
+                value: "10 (bet 3)".into(),
+                tokens: "2.0M".into(),
+                value_per_size: "3.3".into(),
+                size_per_mtok: "1.5".into(),
+            }
+        );
+        assert_eq!(it[1].text, "line one line two");
+        assert_eq!(
+            (it[1].value.as_str(), it[1].size_per_mtok.as_str()),
+            ("1", "-")
+        );
+        assert_eq!(it[2].text.chars().count(), FLOW_TEXT_MAX);
+        assert!(it[2].text.ends_with('…'));
+        for i in [&it[2], &it[3], &it[5]] {
+            assert_eq!(
+                [
+                    &i.size,
+                    &i.value,
+                    &i.tokens,
+                    &i.value_per_size,
+                    &i.size_per_mtok
+                ],
+                ["-"; 5].map(String::from).each_ref(),
+                "{i:?}"
+            );
+        }
+        assert_eq!(it[3].text, "-");
+        // Size 0: no value per size; 0.5M tokens: size 0 per M is 0.
+        assert_eq!(
+            (it[4].value_per_size.as_str(), it[4].size_per_mtok.as_str()),
+            ("-", "0")
+        );
+        let many: Vec<Value> = (0..70).map(|i| json!({"text": format!("{i}")})).collect();
+        assert_eq!(flow_items(&json!({ "items": many })).len(), FLOW_ITEMS_MAX);
+        // Two significant digits.
+        for (v, want) in [
+            (0.0, "0"),
+            (0.03449, "0.034"),
+            (1.0, "1.0"),
+            (2.46, "2.5"),
+            (9.96, "10"),
+            (12.4, "12"),
+            (1234.0, "1200"),
+            (-3.14, "-3.1"),
+        ] {
+            assert_eq!(value_label(v, Unit::Ratio), want, "{v}");
+        }
     }
 
     #[test]
