@@ -1628,13 +1628,27 @@ fn draw_status(f: &mut Frame, app: &mut App, row: Rect, channel: &str, hint: boo
             row.width -= w;
         }
     }
-    if row.height == 0 || (sum.is_empty() && flags == 0) {
+    // The highest open ask in #control, colored by its level.
+    let ask = crate::needs::top_ask(&app.needs);
+    if row.height == 0 || (sum.is_empty() && flags == 0 && ask.is_none()) {
         return;
     }
     let sep = || Span::styled("  ·  ", theme::faint());
     // ⚑ N: the flagged tabs; `!` goes through them.
     let flag = |spans: &mut Vec<Span<'static>>| {
-        spans.push(Span::styled(format!("⚑ {flags}"), theme::bright()));
+        if flags > 0 {
+            spans.push(Span::styled(format!("⚑ {flags}"), theme::bright()));
+        }
+        if let Some(l) = ask {
+            use crate::control::{AskLevel, Health};
+            let style = match l {
+                AskLevel::Hurting => Style::new().fg(control::health_color(Health::Page)),
+                AskLevel::Waiting => Style::new().fg(control::health_color(Health::Warn)),
+                AskLevel::Fyi => theme::muted(),
+            };
+            let gap = if flags > 0 { "  " } else { "" };
+            spans.push(Span::styled(format!("{gap}ask: {}", l.label()), style));
+        }
     };
     if sum.is_empty() {
         let mut spans = vec![Span::raw(" ")];
@@ -1704,7 +1718,7 @@ fn draw_status(f: &mut Frame, app: &mut App, row: Rect, channel: &str, hint: boo
             theme::bright(),
         ));
     }
-    if flags > 0 {
+    if flags > 0 || ask.is_some() {
         spans.push(Span::raw("   "));
         flag(&mut spans);
     }
@@ -4227,6 +4241,52 @@ mod tests {
         (0..h)
             .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
             .collect()
+    }
+
+    /// An open ask in #control: the status line names its level, and it
+    /// goes once the ask closes.
+    #[test]
+    fn an_open_ask_shows_on_the_status_line() {
+        use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
+        let mut app = loop_fixture();
+        let bot = Keys::generate();
+        let op = app.checklists.trust.owner.clone();
+        let ctl = app.control.channel.clone();
+        let fence = crate::control::DETAILS_FENCE;
+        let d = r#"{"level":"hurting","what":"relay down","do":"restart","cost":"prod","channel":"c","link":"l"}"#;
+        let ask = EventBuilder::new(
+            Kind::Custom(9),
+            format!("Prod hurting: relay down\n\n{fence}\n{d}\n```"),
+        )
+        .tags(
+            [
+                vec!["h", ctl.as_str()],
+                vec!["control-topic", "ask"],
+                vec!["control-action", "go", "👍"],
+                vec!["control-approver", op.as_str()],
+            ]
+            .map(|t| Tag::parse(t).unwrap()),
+        )
+        .custom_created_at(Timestamp::from(crate::sync::now() - 60))
+        .sign_with_keys(&bot)
+        .unwrap();
+        assert!(app.control.apply(&ask));
+        let s = screen_text(&mut app, 120, 34);
+        assert!(s.contains("ask: hurting"), "{s}");
+        assert_eq!(app.needs[0].text, "relay down");
+        let close = EventBuilder::new(Kind::Custom(9), "fixed")
+            .tags(
+                [
+                    vec!["h", ctl.as_str()],
+                    vec!["e", &ask.id.to_hex(), "", "root"],
+                    vec!["control-status", "closed", "withdrawn"],
+                ]
+                .map(|t| Tag::parse(t).unwrap()),
+            )
+            .sign_with_keys(&bot)
+            .unwrap();
+        assert!(app.control.apply(&close));
+        assert!(!screen_text(&mut app, 120, 34).contains("ask: "));
     }
 
     /// A second list in the loop channel: the status line says contested

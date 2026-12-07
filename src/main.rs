@@ -456,6 +456,11 @@ fn handle(app: &mut App, sync: &mut Sync, msg: Msg, restore_active: &mut Option<
             sync.want_profiles(people);
             refresh_sections(app, sync, restore_active);
             sync.load_needs(&app.store, &app.checklists.trust.owner);
+            // The open asks are needs rows: read #control from the start.
+            if !app.control.loaded {
+                let ch = app.control.channel.clone();
+                sync.load_control(&ch);
+            }
         }
         Msg::Channels(Err(e)) => app.say(format!("couldn't load channels: {e}")),
         Msg::Lanes(Ok(evs)) => {

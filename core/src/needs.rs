@@ -10,10 +10,15 @@
 //! posts anywhere in the channel after its ask (the watcher's rule; a
 //! release row only in its thread) or the record moves on; an item row once
 //! the record moves on.
+//!
+//! Asks: each open ask (ask/1, a request note in #control) is a row by its
+//! level, ahead of the rest, until its own close rule closes it
+//! (`control::Board::status`); his posts elsewhere never clear one.
 
 use std::collections::HashMap;
 
 use crate::checklist::{Checklists, WatchState};
+use crate::control::{AskLevel, Board};
 use crate::model::{Message, Store};
 use crate::telemetry::Agents;
 
@@ -31,6 +36,8 @@ pub enum Reason {
     Mention,
     /// A person wrote to him in a DM.
     Dm,
+    /// An open ask in #control, at its level.
+    Ask(AskLevel),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -72,6 +79,7 @@ impl Row {
             Reason::Contested(_) => "contested".into(),
             Reason::Mention => "mention".into(),
             Reason::Dm => "dm".into(),
+            Reason::Ask(l) => l.label().into(),
         }
     }
 }
@@ -190,11 +198,46 @@ pub async fn fill_busy_lists(
     events
 }
 
-/// Every row, oldest first.
+/// The highest level among the open asks in `rows`: the card's color.
+pub fn top_ask(rows: &[Row]) -> Option<AskLevel> {
+    rows.iter()
+        .filter_map(|r| match r.reason {
+            Reason::Ask(l) => Some(l),
+            _ => None,
+        })
+        .max()
+}
+
+/// One row per open ask on `control`: by level (hurting first), then
+/// newest first.
+fn ask_rows(control: &Board) -> Vec<Row> {
+    let mut asks = control.open_asks();
+    // Newest first already; the sort is stable.
+    asks.sort_by_key(|n| std::cmp::Reverse(n.ask_level()));
+    asks.into_iter()
+        .map(|n| {
+            let what = n.details.as_ref().ok().and_then(|d| d["what"].as_str());
+            Row {
+                reason: Reason::Ask(n.ask_level()),
+                channel: control.channel.clone(),
+                who: n.author.clone(),
+                text: one_line(what.unwrap_or(&n.summary)),
+                at: n.created_at,
+                message: Some(n.id.clone()),
+                thread: None,
+                key: format!("ask:{}", n.id),
+            }
+        })
+        .collect()
+}
+
+/// Every row: the open asks on `control` (`ask_rows`), then the rest
+/// oldest first.
 /// The operator is the checklist owner (config `owner`, default lucian).
 pub fn rows(
     store: &Store,
     lists: &Checklists,
+    control: &Board,
     is_bot: impl Fn(&str) -> bool,
     now: u64,
 ) -> Vec<Row> {
@@ -356,7 +399,9 @@ pub fn rows(
         }
     }
     out.sort_by(|a, b| (a.at, &a.key).cmp(&(b.at, &b.key)));
-    out
+    let mut asks = ask_rows(control);
+    asks.append(&mut out);
+    asks
 }
 
 #[cfg(test)]
@@ -369,10 +414,12 @@ mod tests {
     const CH: &str = "2130646b-d6c8-4ec3-93e3-36f77bee1a37";
     const DM: &str = "bcd11c3d-f78b-4934-8e48-c08b6baed1c5";
     const NOW: u64 = 1_800_000_000;
+    const CTL: &str = crate::control::DEFAULT_CHANNEL;
 
     struct World {
         store: Store,
         lists: Checklists,
+        control: Board,
         op: Keys,
         human: Keys,
         bot: Keys,
@@ -406,6 +453,7 @@ mod tests {
             World {
                 store,
                 lists,
+                control: Board::new(CTL),
                 op,
                 human,
                 bot,
@@ -491,6 +539,7 @@ mod tests {
             rows(
                 &self.store,
                 &self.lists,
+                &self.control,
                 |pk| bots.iter().any(|b| b == pk),
                 NOW,
             )
@@ -877,5 +926,165 @@ mod tests {
         let op = w.op.clone();
         head(&mut w, &op, &bk, "running", NOW - 200);
         assert!(w.rows().is_empty());
+    }
+
+    /// An event in #control: an ask note when `root` is None, else a reply
+    /// in its thread (with `extra` tags, e.g. control-status).
+    fn ctl_event(k: &Keys, kind: u16, content: &str, tags: Vec<Vec<String>>, at: u64) -> Event {
+        EventBuilder::new(Kind::Custom(kind), content)
+            .tags(tags.into_iter().map(|t| Tag::parse(t).unwrap()))
+            .custom_created_at(Timestamp::from(at))
+            .sign_with_keys(k)
+            .unwrap()
+    }
+
+    fn t(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    impl World {
+        /// `who` raises an ask at `level`, approver: the operator.
+        fn ask(&mut self, who: &Keys, level: &str, what: &str, at: u64) -> String {
+            let op = World::pk(&self.op);
+            let d = serde_json::json!({"level": level, "what": what, "do": "say go",
+                "cost": "the lane waits", "channel": CH, "link": format!("buzz://message?channel={CH}")});
+            let content = format!(
+                "{level}: {what}\n\n{}\n{d:#}\n```",
+                crate::control::DETAILS_FENCE
+            );
+            let ev = ctl_event(
+                who,
+                9,
+                &content,
+                vec![
+                    t(&["h", CTL]),
+                    t(&["t", "control"]),
+                    t(&["control-topic", "ask"]),
+                    t(&["control-day", "2027-01-15"]),
+                    t(&["control-source", "taskbot"]),
+                    t(&["control-schema", "ask/1"]),
+                    t(&["control-status", "open"]),
+                    t(&["control-action", "go", "👍"]),
+                    t(&["control-action", "decline", "👎"]),
+                    t(&["control-approver", &op]),
+                    t(&["p", &op]),
+                ],
+                at,
+            );
+            assert!(self.control.apply(&ev));
+            ev.id.to_hex()
+        }
+
+        fn react(&mut self, who: &Keys, id: &str, emoji: &str, at: u64) {
+            let ev = ctl_event(who, 7, emoji, vec![t(&["h", CTL]), t(&["e", id])], at);
+            assert!(self.control.apply(&ev));
+        }
+
+        fn ctl_reply(&mut self, who: &Keys, id: &str, text: &str, status: &[&str], at: u64) {
+            let mut tags = vec![t(&["h", CTL]), t(&["e", id, "", "root"])];
+            if !status.is_empty() {
+                tags.push(t(status));
+            }
+            assert!(self.control.apply(&ctl_event(who, 9, text, tags, at)));
+        }
+    }
+
+    #[test]
+    fn an_open_ask_is_a_row_until_it_closes() {
+        let mut w = World::new();
+        let (op, bot, human) = (w.op.clone(), w.bot.clone(), w.human.clone());
+        let id = w.ask(&bot, "waiting", "Merge the ask lane?\nmore", NOW - 600);
+        let r = w.rows();
+        assert_eq!(keys(&r), ["waiting"]);
+        assert_eq!(r[0].key, format!("ask:{id}"));
+        assert_eq!(r[0].text, "Merge the ask lane?");
+        assert_eq!(
+            (r[0].who.as_str(), r[0].at),
+            (World::pk(&bot).as_str(), NOW - 600)
+        );
+        assert_eq!(r[0].link(), format!("buzz://message?channel={CTL}&id={id}"));
+        // He posts elsewhere (the source channel, #control itself): it stays.
+        w.post(&op, CH, "on it", None, None, NOW - 500);
+        w.post(&op, CTL, "unrelated", None, None, NOW - 500);
+        // Someone else's 👍, his reaction off the declared actions, the
+        // watcher's ping and the asker's plain reply in the thread: it stays.
+        w.react(&human, &id, "👍", NOW - 450);
+        w.react(&op, &id, "🎉", NOW - 440);
+        let watcher = w.watcher.clone();
+        w.ctl_reply(&watcher, &id, "Ask: merge the ask lane?", &[], NOW - 430);
+        w.ctl_reply(&bot, &id, "still waiting", &[], NOW - 420);
+        // The same author raises a second ask: no supersede.
+        let second = w.ask(&bot, "fyi", "Second thing", NOW - 400);
+        assert_eq!(keys(&w.rows()), ["waiting", "fyi"]);
+        // His 👍 (skin tone and all) closes the first.
+        w.react(&op, &id, "👍🏽", NOW - 300);
+        let r = w.rows();
+        assert_eq!(keys(&r), ["fyi"]);
+        assert_eq!(r[0].key, format!("ask:{second}"));
+        let n = w.control.note(&id).unwrap().clone();
+        let s = w.control.status(&n);
+        assert_eq!(
+            (s.status.as_deref(), s.outcome.as_deref()),
+            (Some("closed"), Some("go"))
+        );
+        // His plain reply answers one; the author's `closed` reply withdraws one.
+        w.ctl_reply(&op, &second, "fine, noted", &[], NOW - 200);
+        assert!(w.rows().is_empty());
+        let s = w.control.status(w.control.note(&second).unwrap());
+        assert_eq!(s.outcome.as_deref(), Some("answered"));
+        let third = w.ask(&bot, "hurting", "Prod is down", NOW - 100);
+        assert_eq!(keys(&w.rows()), ["hurting"]);
+        // A `closed` reply from someone else doesn't count.
+        w.ctl_reply(
+            &human,
+            &third,
+            "x",
+            &["control-status", "closed", "done"],
+            NOW - 60,
+        );
+        assert_eq!(keys(&w.rows()), ["hurting"]);
+        w.ctl_reply(
+            &bot,
+            &third,
+            "fixed",
+            &["control-status", "closed", "withdrawn"],
+            NOW - 50,
+        );
+        assert!(w.rows().is_empty());
+        let s = w.control.status(w.control.note(&third).unwrap());
+        assert_eq!(s.outcome.as_deref(), Some("withdrawn"));
+    }
+
+    /// The first close wins: an earlier 👎 before a later reply.
+    #[test]
+    fn an_ask_closes_at_its_first_close() {
+        let mut w = World::new();
+        let (op, bot) = (w.op.clone(), w.bot.clone());
+        let id = w.ask(&bot, "waiting", "Ship it?", NOW - 600);
+        w.ctl_reply(&op, &id, "no", &[], NOW - 100);
+        w.react(&op, &id, "👎", NOW - 200);
+        let s = w.control.status(w.control.note(&id).unwrap());
+        assert_eq!(s.outcome.as_deref(), Some("decline"));
+    }
+
+    #[test]
+    fn asks_sort_by_level_then_newest_ahead_of_the_rest() {
+        let mut w = World::new();
+        let (op, bot, human) = (w.op.clone(), w.bot.clone(), w.human.clone());
+        assert_eq!(top_ask(&w.rows()), None);
+        w.post(&human, DM, "lunch?", None, None, NOW - 1000);
+        let fyi = w.ask(&bot, "fyi", "fyi", NOW - 500);
+        let w_old = w.ask(&bot, "waiting", "old", NOW - 400);
+        assert_eq!(top_ask(&w.rows()), Some(AskLevel::Waiting));
+        let hurt = w.ask(&bot, "hurting", "down", NOW - 300);
+        let w_new = w.ask(&bot, "waiting", "new", NOW - 200);
+        let r = w.rows();
+        let got: Vec<String> = r.iter().take(4).map(|r| r.key.clone()).collect();
+        let want = [&hurt, &w_new, &w_old, &fyi].map(|id| format!("ask:{id}"));
+        assert_eq!(got, want);
+        assert_eq!(keys(&r)[4], "dm");
+        assert_eq!(top_ask(&r), Some(AskLevel::Hurting));
+        w.react(&op, &hurt, "👍", NOW - 10);
+        assert_eq!(top_ask(&w.rows()), Some(AskLevel::Waiting));
     }
 }

@@ -29,7 +29,10 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
 - Tabs show the channel's mode (🧠 ideating, 🚀 running, nothing when off) and flash to 🚩 when the channel
   needs you (running: the watcher says so or the wrap-up just finished; ideating: a bot posted after you and
   no agent is working) or to 📣 for a person's @mention or DM. 🚩 outranks 📣. Off channels and DMs show a
-  steady 📣. Running tabs show no unread count. `!` jumps to the next flagged tab, oldest first
+  steady 📣. Running tabs show no unread count. `!` jumps to the next flagged tab, oldest first. An open ask
+  in #control (ask/1) flags the #control tab until its close rule closes it (your 👍/👎 or reply in its thread,
+  or a `closed` status reply), and the status line shows the highest open one as `ask: hurting` (red),
+  `ask: waiting` (amber) or `ask: fyi`
 - `M` the mode picker: `j` `k` or arrows move, `M` advances and wraps, `⏎` sets it (no confirm). Running posts
   a "go" from you @mentioning the list's creator, then, once the relay stores it, flips the header to running
   as the owner with that go; back to ideating flips the header as the owner; a channel

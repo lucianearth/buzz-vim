@@ -30,6 +30,10 @@ pub const TAG_ACTION: &str = "control-action";
 pub const TAG_APPROVER: &str = "control-approver";
 pub const TAG_STATUS: &str = "control-status";
 pub const DETAILS_FENCE: &str = "```json control-details";
+/// An ask (ask/1): one thing that needs the operator, from any channel.
+/// Its status follows its own close rule ([`Board::status`]) and a newer
+/// note never supersedes it.
+pub const ASK_TOPIC: &str = "ask";
 /// How far back the view reads.
 pub const DAYS_BACK: u64 = 60;
 
@@ -74,6 +78,39 @@ pub struct Note {
 impl Note {
     pub fn is_request(&self) -> bool {
         !self.actions.is_empty()
+    }
+
+    pub fn is_ask(&self) -> bool {
+        self.topic == ASK_TOPIC
+    }
+
+    /// An ask's level from its details; a missing or unknown one reads as
+    /// waiting, so the ask still shows.
+    pub fn ask_level(&self) -> AskLevel {
+        match self.details.as_ref().ok().and_then(|d| d["level"].as_str()) {
+            Some("hurting") => AskLevel::Hurting,
+            Some("fyi") => AskLevel::Fyi,
+            _ => AskLevel::Waiting,
+        }
+    }
+}
+
+/// How much an ask hurts, lowest first: `max` is the card color
+/// (hurting red > waiting amber > fyi).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AskLevel {
+    Fyi,
+    Waiting,
+    Hurting,
+}
+
+impl AskLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            AskLevel::Hurting => "hurting",
+            AskLevel::Waiting => "waiting",
+            AskLevel::Fyi => "fyi",
+        }
     }
 }
 
@@ -133,6 +170,15 @@ pub fn aliases(action: &str) -> &'static [&'static str] {
     }
 }
 
+/// The ask/1 contract's normalization: [`normalize_reaction`], and NIP-25's
+/// `""` is `+`.
+fn ask_emoji(content: &str) -> String {
+    match normalize_reaction(content) {
+        e if e.is_empty() => "+".into(),
+        e => e,
+    }
+}
+
 /// The thread root a kind 9 replies into, if it is a reply.
 fn reply_root(ev: &Event) -> Option<String> {
     Message::from_event(ev).root.or_else(|| first(ev, "e"))
@@ -175,6 +221,7 @@ pub fn parse_note(ev: &Event) -> Option<Note> {
 #[derive(Clone, Debug)]
 struct Reaction {
     by: String,
+    at: u64,
     emoji: String,
 }
 
@@ -276,6 +323,7 @@ impl Board {
                         ev.id.to_hex(),
                         Reaction {
                             by: ev.pubkey.to_hex(),
+                            at: ev.created_at.as_secs(),
                             emoji: normalize_reaction(&ev.content),
                         },
                     )
@@ -406,6 +454,9 @@ impl Board {
     /// the 04:00 stage replaces yesterday's offer with today's). Another
     /// author's note never supersedes one.
     pub fn superseded_by(&self, note: &Note) -> Option<&Note> {
+        if note.is_ask() {
+            return None;
+        }
         let (Some(d), Some(s)) = (note.day.as_deref(), note.source.as_deref()) else {
             return None;
         };
@@ -424,8 +475,11 @@ impl Board {
     /// A request's status: a `closed` reply by the author or an approver,
     /// else `superseded` (with the newer note as `by_event`) once
     /// `superseded_by` finds one, else the newest `control-status` reply,
-    /// else the note's own tag.
+    /// else the note's own tag. An ask follows [`Board::ask_status`].
     pub fn status(&self, note: &Note) -> Status {
+        if note.is_ask() {
+            return self.ask_status(note);
+        }
         let newest = self
             .replies
             .get(&note.id)
@@ -463,6 +517,59 @@ impl Board {
                 by_event: None,
             },
         }
+    }
+
+    /// An ask's status (ask/1; aei `ask_status`): closed at the first of an
+    /// approver's reaction with a declared action's emoji (outcome: the
+    /// action), an approver's plain reply in its thread (`answered`), a
+    /// `control-status closed <outcome>` reply by the author or an
+    /// approver. Otherwise open. Posts anywhere else never close it.
+    fn ask_status(&self, note: &Note) -> Status {
+        let approver = |by: &str| note.approvers.iter().any(|a| a == by);
+        let mut closes: Vec<(u64, &str, String)> = vec![];
+        for (id, r) in self.reactions.get(&note.id).into_iter().flatten() {
+            if !approver(&r.by) {
+                continue;
+            }
+            let emoji = ask_emoji(&r.emoji);
+            if let Some(a) = note.actions.iter().find(|a| ask_emoji(&a.emoji) == emoji) {
+                closes.push((r.at, id, a.name.clone()));
+            }
+        }
+        for r in self.replies.get(&note.id).into_iter().flatten() {
+            let outcome = match &r.status {
+                Some((s, o)) if s == "closed" && (r.by == note.author || approver(&r.by)) => {
+                    o.clone().unwrap_or_else(|| "closed".into())
+                }
+                Some(_) => continue,
+                None if approver(&r.by) => "answered".into(),
+                None => continue,
+            };
+            closes.push((r.at, &r.id, outcome));
+        }
+        match closes.into_iter().min() {
+            Some((_, id, outcome)) => Status {
+                status: Some("closed".into()),
+                outcome: Some(outcome),
+                by_event: Some(id.to_string()),
+            },
+            None => Status {
+                status: Some("open".into()),
+                outcome: None,
+                by_event: None,
+            },
+        }
+    }
+
+    /// Open asks, newest first.
+    pub fn open_asks(&self) -> Vec<&Note> {
+        let mut v: Vec<&Note> = self
+            .notes
+            .values()
+            .filter(|n| n.is_ask() && self.status(n).status.as_deref() == Some("open"))
+            .collect();
+        v.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+        v
     }
 
     /// Whether `me` may vote `action` on `note`, and why not.
