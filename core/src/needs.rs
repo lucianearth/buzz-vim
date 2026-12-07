@@ -217,18 +217,19 @@ pub fn top_ask(rows: &[Row]) -> Option<AskLevel> {
 /// One row per open ask on `control` that names `op` as an approver (only
 /// those can he close): by level (hurting first), then newest first.
 fn ask_rows(control: &Board, op: &str) -> Vec<Row> {
-    let mut asks: Vec<&crate::control::Note> = control
+    let mut asks: Vec<(AskLevel, &crate::control::Note)> = control
         .open_requests()
         .into_iter()
-        .filter(|n| n.is_ask() && n.approvers.iter().any(|a| a == op))
+        .filter(|n| n.approvers.iter().any(|a| a == op))
+        .filter_map(|n| Some((n.ask_level()?, n)))
         .collect();
     // Newest first already; the sort is stable.
-    asks.sort_by_key(|n| std::cmp::Reverse(n.ask_level()));
+    asks.sort_by_key(|(l, _)| std::cmp::Reverse(*l));
     asks.into_iter()
-        .map(|n| {
+        .map(|(level, n)| {
             let what = n.details.as_ref().ok().and_then(|d| d["what"].as_str());
             Row {
-                reason: Reason::Ask(n.ask_level()),
+                reason: Reason::Ask(level),
                 channel: control.channel.clone(),
                 who: n.author.clone(),
                 text: one_line(what.unwrap_or(&n.summary)),
@@ -968,32 +969,39 @@ mod tests {
             what: &str,
             at: u64,
         ) -> String {
-            let op = approver.to_string();
             let d = serde_json::json!({"level": level, "what": what, "do": "say go",
                 "cost": "the lane waits", "channel": CH, "link": format!("buzz://message?channel={CH}")});
-            let content = format!(
-                "{level}: {what}\n\n{}\n{d:#}\n```",
-                crate::control::DETAILS_FENCE
-            );
-            let ev = ctl_event(
-                who,
-                9,
-                &content,
-                vec![
-                    t(&["h", CTL]),
-                    t(&["t", "control"]),
-                    t(&["control-topic", "ask"]),
-                    t(&["control-day", "2027-01-15"]),
-                    t(&["control-source", "taskbot"]),
-                    t(&["control-schema", "ask/1"]),
-                    t(&["control-status", "open"]),
-                    t(&["control-action", "go", "👍"]),
-                    t(&["control-action", "decline", "👎"]),
-                    t(&["control-approver", &op]),
-                    t(&["p", &op]),
-                ],
-                at,
-            );
+            self.ask_raw(who, approver, &d, true, at)
+        }
+
+        /// `who` posts an `ask` note with details `d` naming `approver`,
+        /// declaring go/decline when `actions`.
+        fn ask_raw(
+            &mut self,
+            who: &Keys,
+            approver: &str,
+            d: &serde_json::Value,
+            actions: bool,
+            at: u64,
+        ) -> String {
+            let op = approver.to_string();
+            let content = format!("ask\n\n{}\n{d:#}\n```", crate::control::DETAILS_FENCE);
+            let mut tags = vec![
+                t(&["h", CTL]),
+                t(&["t", "control"]),
+                t(&["control-topic", "ask"]),
+                t(&["control-day", "2027-01-15"]),
+                t(&["control-source", "taskbot"]),
+                t(&["control-schema", "ask/1"]),
+                t(&["control-status", "open"]),
+                t(&["control-approver", &op]),
+                t(&["p", &op]),
+            ];
+            if actions {
+                tags.push(t(&["control-action", "go", "👍"]));
+                tags.push(t(&["control-action", "decline", "👎"]));
+            }
+            let ev = ctl_event(who, 9, &content, tags, at);
             assert!(self.control.apply(&ev));
             ev.id.to_hex()
         }
@@ -1141,5 +1149,73 @@ mod tests {
         assert_eq!(keys(&w.rows()), ["waiting"]);
         w.react(&op, &id, "👍", NOW - 600);
         assert!(w.rows().is_empty());
+    }
+
+    /// His reaction on the watcher's ping (an `ask-ping` reply in the ask's
+    /// thread) closes the ask as one on the ask would.
+    #[test]
+    fn his_reaction_on_an_ask_ping_closes_the_ask() {
+        let mut w = World::new();
+        let (op, bot, watcher) = (w.op.clone(), w.bot.clone(), w.watcher.clone());
+        let id = w.ask(&bot, "hurting", "Prod is down", NOW - 600);
+        let ping = ctl_event(
+            &watcher,
+            9,
+            "Ask: Prod is down",
+            vec![
+                t(&["h", CTL]),
+                t(&["e", &id, "", "root"]),
+                t(&["ask-ping", "1"]),
+            ],
+            NOW - 500,
+        );
+        assert!(w.control.apply(&ping));
+        assert_eq!(keys(&w.rows()), ["hurting"]);
+        w.react(&op, &ping.id.to_hex(), "👎", NOW - 400);
+        assert!(w.rows().is_empty());
+        let s = w.control.status(w.control.note(&id).unwrap());
+        assert_eq!(s.outcome.as_deref(), Some("decline"));
+    }
+
+    /// Every malformed ask is no row; a well-formed one beside them is.
+    #[test]
+    fn a_malformed_ask_is_no_row() {
+        let mut w = World::new();
+        let (bot, op) = (w.bot.clone(), World::pk(&w.op));
+        let good = serde_json::json!({"level": "fyi", "what": "w", "do": "d",
+            "cost": "c", "channel": CH, "link": "l"});
+        let with = |k: &str, v: serde_json::Value| {
+            let mut d = good.clone();
+            d[k] = v;
+            d
+        };
+        let mut missing = good.clone();
+        missing.as_object_mut().unwrap().remove("cost");
+        for (i, d) in [
+            with("level", "urgent".into()),
+            missing,
+            with("do", "  \n ".into()),
+            with("link", "x".repeat(2001).into()),
+            with("what", 5.into()),
+            serde_json::json!(["not", "an", "object"]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            w.ask_raw(&bot, &op, d, true, NOW - 600 + i as u64);
+        }
+        w.ask_raw(&bot, &op, &good, false, NOW - 500);
+        assert!(w.rows().is_empty());
+        assert_eq!(top_ask(&w.rows()), None);
+        let id = w.ask_raw(
+            &bot,
+            &op,
+            &with("what", "x".repeat(2000).into()),
+            true,
+            NOW - 400,
+        );
+        let r = w.rows();
+        assert_eq!(keys(&r), ["fyi"]);
+        assert_eq!(r[0].key, format!("ask:{id}"));
     }
 }

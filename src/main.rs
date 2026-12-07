@@ -201,10 +201,10 @@ async fn run(
                 match l {
                     Live::Event { sub, event } if sub == "control" => {
                         if app.control.apply(&event) {
-                            if control::parse_note(&event).is_some() {
-                                // A new note: follow its reactions too.
+                            if control::follows_reactions(&event) {
+                                // A new note or ask ping: follow its reactions too.
                                 let ch = app.control.channel.clone();
-                                sync.control_tail(&ch, &app.control.note_ids());
+                                sync.control_tail(&ch, &app.control.reaction_targets());
                             }
                             sync.want_profiles([event.pubkey.to_hex()]);
                         }
@@ -379,7 +379,7 @@ fn handle(app: &mut App, sync: &mut Sync, msg: Msg, restore_active: &mut Option<
                     {
                         app.control_note = None;
                     }
-                    let ids = board.note_ids();
+                    let ids = board.reaction_targets();
                     app.control = board;
                     sync.control_tail(&channel, &ids);
                     sync.want_profiles(want);
