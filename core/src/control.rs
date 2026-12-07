@@ -30,6 +30,18 @@ pub const TAG_ACTION: &str = "control-action";
 pub const TAG_APPROVER: &str = "control-approver";
 pub const TAG_STATUS: &str = "control-status";
 pub const DETAILS_FENCE: &str = "```json control-details";
+/// An ask (ask/1): one thing that needs the operator, from any channel.
+/// Its status follows its own close rule ([`Board::status`]) and a newer
+/// note never supersedes it. Only a well-formed one is an ask
+/// ([`Note::ask_level`]).
+pub const ASK_TOPIC: &str = "ask";
+/// The tag on the watcher's (aei ask-watch) ping replies in an ask's
+/// thread; an approver's reaction on a ping counts as one on the ask.
+pub const TAG_ASK_PING: &str = "ask-ping";
+/// The longest an ask's text fields may be, in chars.
+pub const ASK_FIELD_MAX: usize = 2000;
+/// The text fields every ask's details carry.
+pub const ASK_FIELDS: &[&str] = &["what", "do", "cost", "channel", "link"];
 /// How far back the view reads.
 pub const DAYS_BACK: u64 = 60;
 
@@ -72,8 +84,60 @@ pub struct Note {
 }
 
 impl Note {
+    /// A note that declares actions, unless it is a malformed ask: that is
+    /// no request and no ask, an ordinary control note.
     pub fn is_request(&self) -> bool {
-        !self.actions.is_empty()
+        !self.actions.is_empty() && (self.topic != ASK_TOPIC || self.is_ask())
+    }
+
+    /// A well-formed ask ([`Note::ask_level`]).
+    pub fn is_ask(&self) -> bool {
+        self.ask_level().is_some()
+    }
+
+    /// An ask's level; None when the note is not a well-formed ask. The one
+    /// rule (as aei ask-watch and the buzz CLI): topic `ask`, details a JSON
+    /// object, `level` one of hurting/waiting/fyi, each of `what`, `do`,
+    /// `cost`, `channel`, `link` a string non-blank after trimming and at
+    /// most [`ASK_FIELD_MAX`] chars, and at least one declared action.
+    pub fn ask_level(&self) -> Option<AskLevel> {
+        if self.topic != ASK_TOPIC || self.actions.is_empty() {
+            return None;
+        }
+        let d = self.details.as_ref().ok()?.as_object()?;
+        let level = match d.get("level")?.as_str()? {
+            "hurting" => AskLevel::Hurting,
+            "waiting" => AskLevel::Waiting,
+            "fyi" => AskLevel::Fyi,
+            _ => return None,
+        };
+        ASK_FIELDS
+            .iter()
+            .all(|f| {
+                d.get(*f)
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| !v.trim().is_empty() && v.chars().count() <= ASK_FIELD_MAX)
+            })
+            .then_some(level)
+    }
+}
+
+/// How much an ask hurts, lowest first: `max` is the card color
+/// (hurting red > waiting amber > fyi).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AskLevel {
+    Fyi,
+    Waiting,
+    Hurting,
+}
+
+impl AskLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            AskLevel::Hurting => "hurting",
+            AskLevel::Waiting => "waiting",
+            AskLevel::Fyi => "fyi",
+        }
     }
 }
 
@@ -133,9 +197,31 @@ pub fn aliases(action: &str) -> &'static [&'static str] {
     }
 }
 
+/// The ask/1 contract's normalization: [`normalize_reaction`], and NIP-25's
+/// `""` is `+`.
+fn ask_emoji(content: &str) -> String {
+    match normalize_reaction(content) {
+        e if e.is_empty() => "+".into(),
+        e => e,
+    }
+}
+
 /// The thread root a kind 9 replies into, if it is a reply.
 fn reply_root(ev: &Event) -> Option<String> {
     Message::from_event(ev).root.or_else(|| first(ev, "e"))
+}
+
+/// A watcher's ping: a kind-9 reply carrying an [`TAG_ASK_PING`] tag (any
+/// value, any author). It counts for the ask at its thread root.
+fn is_ask_ping(ev: &Event) -> bool {
+    ev.kind.as_u16() == 9 && reply_root(ev).is_some() && tag_rows(ev, TAG_ASK_PING).next().is_some()
+}
+
+/// Whether reactions on `ev` matter to the board: a note's, or an ask
+/// ping's. A new one live means following its reactions too
+/// ([`Board::reaction_targets`], [`tail_filters`]).
+pub fn follows_reactions(ev: &Event) -> bool {
+    parse_note(ev).is_some() || is_ask_ping(ev)
 }
 
 /// A control note, or None when the event isn't one.
@@ -175,6 +261,7 @@ pub fn parse_note(ev: &Event) -> Option<Note> {
 #[derive(Clone, Debug)]
 struct Reaction {
     by: String,
+    at: u64,
     emoji: String,
 }
 
@@ -185,6 +272,8 @@ struct Reply {
     at: u64,
     /// (status, outcome) from its `control-status` tag.
     status: Option<(String, Option<String>)>,
+    /// An ask ping ([`TAG_ASK_PING`]).
+    ping: bool,
 }
 
 /// A request's status now.
@@ -256,6 +345,7 @@ impl Board {
                         status: tag_rows(ev, TAG_STATUS)
                             .next()
                             .and_then(|s| Some((s.get(1)?.clone(), s.get(2).cloned()))),
+                        ping: is_ask_ping(ev),
                     });
                     return true;
                 }
@@ -276,6 +366,7 @@ impl Board {
                         ev.id.to_hex(),
                         Reaction {
                             by: ev.pubkey.to_hex(),
+                            at: ev.created_at.as_secs(),
                             emoji: normalize_reaction(&ev.content),
                         },
                     )
@@ -291,6 +382,17 @@ impl Board {
 
     pub fn note_ids(&self) -> Vec<String> {
         self.notes.keys().cloned().collect()
+    }
+
+    /// The events whose reactions the live tail follows: every note, and
+    /// every ask ping reply ([`follows_reactions`]).
+    pub fn reaction_targets(&self) -> Vec<String> {
+        let pings = self.replies.values().flatten().filter(|r| r.ping);
+        self.notes
+            .keys()
+            .cloned()
+            .chain(pings.map(|r| r.id.clone()))
+            .collect()
     }
 
     /// Notes that count: per (topic, day, source) the newest by created_at
@@ -319,9 +421,14 @@ impl Board {
             let e = by.entry(n.topic.clone()).or_default();
             e.0.insert(n.day.clone().unwrap_or_default());
             e.1.insert(n.source.clone().unwrap_or_default());
-            if n.is_request() && self.status(n).status.as_deref() == Some("open") {
+            if n.is_request() && !n.is_ask() && self.status(n).status.as_deref() == Some("open") {
                 e.2 += 1;
             }
+        }
+        // Asks count one by one: several from a source on a day each stay
+        // open until their own close rule closes them.
+        for n in self.open_requests().into_iter().filter(|n| n.is_ask()) {
+            by.entry(n.topic.clone()).or_default().2 += 1;
         }
         by.into_iter()
             .map(|(topic, (days, sources, open))| TopicRow {
@@ -424,8 +531,11 @@ impl Board {
     /// A request's status: a `closed` reply by the author or an approver,
     /// else `superseded` (with the newer note as `by_event`) once
     /// `superseded_by` finds one, else the newest `control-status` reply,
-    /// else the note's own tag.
+    /// else the note's own tag. An ask follows [`Board::ask_status`].
     pub fn status(&self, note: &Note) -> Status {
+        if note.is_ask() {
+            return self.ask_status(note);
+        }
         let newest = self
             .replies
             .get(&note.id)
@@ -465,8 +575,60 @@ impl Board {
         }
     }
 
+    /// An ask's status (ask/1; aei `ask_status`): closed at the first of an
+    /// approver's reaction with a declared action's emoji on the ask or on
+    /// an ask ping in its thread (outcome: the action), an approver's plain
+    /// reply in its thread (`answered`), a `control-status closed
+    /// <outcome>` reply by the author or an approver. Otherwise open. Posts
+    /// anywhere else, and closes dated before the note, never close it.
+    fn ask_status(&self, note: &Note) -> Status {
+        let approver = |by: &str| note.approvers.iter().any(|a| a == by);
+        let thread = self.replies.get(&note.id).into_iter().flatten();
+        let targets = std::iter::once(&note.id).chain(thread.filter(|r| r.ping).map(|r| &r.id));
+        // A close dated before the note can't be about it.
+        let mut closes: Vec<(u64, &str, String)> = vec![];
+        for (id, r) in targets.flat_map(|t| self.reactions.get(t)).flatten() {
+            if !approver(&r.by) || r.at < note.created_at {
+                continue;
+            }
+            let emoji = ask_emoji(&r.emoji);
+            if let Some(a) = note.actions.iter().find(|a| ask_emoji(&a.emoji) == emoji) {
+                closes.push((r.at, id, a.name.clone()));
+            }
+        }
+        for r in self.replies.get(&note.id).into_iter().flatten() {
+            if r.at < note.created_at {
+                continue;
+            }
+            let outcome = match &r.status {
+                Some((s, o)) if s == "closed" && (r.by == note.author || approver(&r.by)) => {
+                    o.clone().unwrap_or_else(|| "closed".into())
+                }
+                Some(_) => continue,
+                None if approver(&r.by) => "answered".into(),
+                None => continue,
+            };
+            closes.push((r.at, &r.id, outcome));
+        }
+        match closes.into_iter().min() {
+            Some((_, id, outcome)) => Status {
+                status: Some("closed".into()),
+                outcome: Some(outcome),
+                by_event: Some(id.to_string()),
+            },
+            None => Status {
+                status: Some("open".into()),
+                outcome: None,
+                by_event: None,
+            },
+        }
+    }
+
     /// Whether `me` may vote `action` on `note`, and why not.
     pub fn can_vote(&self, note: &Note, action: usize, me: &str) -> Result<(), String> {
+        if !note.is_request() && !note.actions.is_empty() {
+            return Err("not a request: a malformed ask".into());
+        }
         if note.actions.get(action).is_none() {
             return Err(if note.actions.is_empty() {
                 "not a request: this note declares no actions".into()
@@ -504,8 +666,8 @@ impl Board {
 // ---------- reading the channel ----------
 
 /// The control channel's messages for the last `DAYS_BACK` days before
-/// `now`, and every reaction to its notes; with the note ids, for the live
-/// tail of reactions (`tail_filters`).
+/// `now`, and every reaction to its notes and ask pings; with those ids
+/// ([`follows_reactions`]), for the live tail of reactions (`tail_filters`).
 pub async fn fetch(
     r: &crate::relay::Relay,
     channel: &str,
@@ -514,11 +676,7 @@ pub async fn fetch(
     let since = now.saturating_sub(DAYS_BACK * 86_400);
     let f = json!({"kinds": [9], "#h": [channel], "since": since});
     let mut evs = r.query_all_at_most(f, 5000).await?;
-    let ids: Vec<String> = evs
-        .iter()
-        .filter(|e| parse_note(e).is_some())
-        .map(|e| e.id.to_hex())
-        .collect();
+    let ids = reaction_ids(&evs);
     for chunk in ids.chunks(100) {
         evs.extend(
             r.query_all_at_most(json!({"kinds": [7], "#e": chunk}), 5000)
@@ -528,8 +686,16 @@ pub async fn fetch(
     Ok((evs, ids))
 }
 
+/// The ids among `evs` whose reactions to read: notes and ask pings.
+fn reaction_ids(evs: &[Event]) -> Vec<String> {
+    evs.iter()
+        .filter(|e| follows_reactions(e))
+        .map(|e| e.id.to_hex())
+        .collect()
+}
+
 /// The live tail from `now`: new messages in the channel, and reactions to
-/// `notes`.
+/// `notes` (notes and ask pings: [`Board::reaction_targets`]).
 pub fn tail_filters(channel: &str, notes: &[String], now: u64) -> Vec<Value> {
     let mut filters = vec![json!({"kinds": [9], "#h": [channel], "since": now, "limit": 0})];
     if !notes.is_empty() {
@@ -1174,7 +1340,9 @@ impl Board {
 
     /// Requests still open, newest first: not closed, and not superseded
     /// (`superseded_by`) by a newer note for their day or a newer request
-    /// from the same author, topic and source.
+    /// from the same author, topic and source. An ask is open until its own
+    /// close rule closes it ([`Board::ask_status`]); a malformed one is no
+    /// request ([`Note::is_request`]).
     pub fn open_requests(&self) -> Vec<&Note> {
         let mut v: Vec<&Note> = self
             .notes
@@ -1718,6 +1886,196 @@ mod tests {
                 .unwrap_err(),
             "the request is closed (approve)"
         );
+    }
+
+    /// Several asks from one source on one day each count on the first
+    /// screen (`latest` keeps one note per topic, day and source).
+    fn ask_details() -> Value {
+        json!({"level": "waiting", "what": "x", "do": "say go", "cost": "the lane waits",
+            "channel": "c", "link": "buzz://message?channel=c"})
+    }
+
+    /// An ask note by `keys` naming `op`, with details `d`, declaring go 👍
+    /// and decline 👎 when `actions`.
+    fn ask_ev(keys: &Keys, op: &str, d: &Value, actions: bool, at: u64) -> Event {
+        let content = format!("Waiting on you: x\n\n{DETAILS_FENCE}\n{d:#}\n```");
+        let mut tags: Vec<&[&str]> = vec![
+            &["h", CH],
+            &[TAG_TOPIC, ASK_TOPIC],
+            &[TAG_DAY, "2026-12-07"],
+            &[TAG_SOURCE, "taskbot"],
+            &[TAG_STATUS, "open"],
+        ];
+        let ap = [TAG_APPROVER, op];
+        tags.push(&ap);
+        if actions {
+            tags.push(&[TAG_ACTION, "go", "👍"]);
+            tags.push(&[TAG_ACTION, "decline", "👎"]);
+        }
+        ev(keys, 9, &content, &tags, at)
+    }
+
+    #[test]
+    fn an_approvers_reaction_on_an_ask_ping_closes_the_ask() {
+        let (bot, watcher, lucian, human) = (
+            Keys::generate(),
+            Keys::generate(),
+            Keys::generate(),
+            Keys::generate(),
+        );
+        let op = lucian.public_key().to_hex();
+        let mut b = Board::new(CH);
+        let ask = ask_ev(&bot, &op, &ask_details(), true, 10);
+        let other = ask_ev(&bot, &op, &ask_details(), true, 11);
+        let reply = |k: &Keys, root: &Event, ping: bool, at: u64| {
+            let root = root.id.to_hex();
+            let e = ["e", root.as_str(), "", "root"];
+            let mut tags: Vec<&[&str]> = vec![&["h", CH], &e];
+            if ping {
+                tags.push(&[TAG_ASK_PING, "2"]);
+            }
+            ev(k, 9, "Ask: x", &tags, at)
+        };
+        let ping = reply(&watcher, &ask, true, 20);
+        let plain = reply(&bot, &ask, false, 21);
+        let other_ping = reply(&watcher, &other, true, 22);
+        for e in [&ask, &other, &ping, &plain, &other_ping] {
+            assert!(b.apply(e));
+        }
+        let open =
+            |b: &Board| -> Vec<String> { b.open_requests().iter().map(|n| n.id.clone()).collect() };
+        let react = |k: &Keys, on: &Event, emoji: &str, at: u64| {
+            ev(k, 7, emoji, &[&["h", CH], &["e", &on.id.to_hex()]], at)
+        };
+        // A non-approver's 👍 on the ping, his on a plain reply, his 🎉 off
+        // the actions: still open.
+        b.apply(&react(&human, &ping, "👍", 30));
+        b.apply(&react(&lucian, &plain, "👍", 31));
+        b.apply(&react(&lucian, &ping, "🎉", 32));
+        assert_eq!(open(&b).len(), 2);
+        // His 👍 on the other ask's ping closes that one only.
+        b.apply(&react(&lucian, &other_ping, "👍", 33));
+        assert_eq!(open(&b), vec![ask.id.to_hex()]);
+        // His 👎 on this ask's ping closes it as decline.
+        let no = react(&lucian, &ping, "👎", 40);
+        b.apply(&no);
+        assert!(open(&b).is_empty());
+        let s = b.status(b.note(&ask.id.to_hex()).unwrap());
+        assert_eq!(
+            (s.status.as_deref(), s.outcome.as_deref(), s.by_event),
+            (Some("closed"), Some("decline"), Some(no.id.to_hex()))
+        );
+        // The tail follows the notes and both pings, not the plain reply.
+        let mut want = [&ask, &other, &ping, &other_ping]
+            .map(|e| e.id.to_hex())
+            .to_vec();
+        want.sort();
+        let mut got = b.reaction_targets();
+        got.sort();
+        assert_eq!(got, want);
+        let mut got = reaction_ids(&[
+            ask.clone(),
+            other.clone(),
+            ping.clone(),
+            plain.clone(),
+            other_ping.clone(),
+        ]);
+        got.sort();
+        assert_eq!(got, want);
+        assert!(follows_reactions(&ping) && !follows_reactions(&plain));
+    }
+
+    #[test]
+    fn a_malformed_ask_is_not_an_ask() {
+        let (bot, lucian) = (Keys::generate(), Keys::generate());
+        let op = lucian.public_key().to_hex();
+        let with = |k: &str, v: Value| {
+            let mut d = ask_details();
+            d[k] = v;
+            d
+        };
+        let mut missing = ask_details();
+        missing.as_object_mut().unwrap().remove("channel");
+        let bad: Vec<(Value, bool)> = vec![
+            (with("level", "urgent".into()), true),
+            (with("level", Value::Null), true),
+            (missing, true),
+            (with("cost", " \t ".into()), true),
+            (with("what", "é".repeat(ASK_FIELD_MAX + 1).into()), true),
+            (with("link", json!(["l"])), true),
+            (json!("just a string"), true),
+            (ask_details(), false),
+        ];
+        let mut b = Board::new(CH);
+        for (i, (d, actions)) in bad.iter().enumerate() {
+            let e = ask_ev(&bot, &op, d, *actions, 10 + i as u64);
+            assert!(b.apply(&e));
+            let n = b.note(&e.id.to_hex()).unwrap();
+            assert_eq!(
+                (n.ask_level(), n.is_ask(), n.is_request()),
+                (None, false, false),
+                "{d}"
+            );
+            if *actions {
+                assert!(b.can_vote(n, 0, &op).unwrap_err().contains("malformed ask"));
+            }
+        }
+        // Unreadable details: no ask either.
+        let broken = ev(
+            &bot,
+            9,
+            &format!("x\n\n{DETAILS_FENCE}\n{{nope\n```"),
+            &[
+                &["h", CH],
+                &[TAG_TOPIC, ASK_TOPIC],
+                &[TAG_ACTION, "go", "👍"],
+                &[TAG_APPROVER, &op],
+            ],
+            30,
+        );
+        b.apply(&broken);
+        assert!(b.open_requests().is_empty());
+        assert!(b.topics().iter().all(|t| t.open == 0));
+        // At the limit, in chars: an ask.
+        let good = ask_ev(
+            &bot,
+            &op,
+            &with("what", "é".repeat(ASK_FIELD_MAX).into()),
+            true,
+            40,
+        );
+        b.apply(&good);
+        let ids: Vec<String> = b.open_requests().iter().map(|n| n.id.clone()).collect();
+        assert_eq!(ids, vec![good.id.to_hex()]);
+        assert_eq!(
+            b.note(&good.id.to_hex()).unwrap().ask_level(),
+            Some(AskLevel::Waiting)
+        );
+        assert_eq!(b.topics()[0].open, 1);
+    }
+
+    #[test]
+    fn topics_count_every_open_ask() {
+        let (bot, lucian) = (Keys::generate(), Keys::generate());
+        let op = lucian.public_key().to_hex();
+        let mut b = Board::new(CH);
+        let ask = |at: u64| ask_ev(&bot, &op, &ask_details(), true, at);
+        let (a1, a2, a3) = (ask(10), ask(20), ask(30));
+        for e in [&a1, &a2, &a3] {
+            b.apply(e);
+        }
+        b.apply(&note(&bot, "2026-12-07", "build-box", 5, &details(1), &[]));
+        let t = b.topics();
+        let row = |name: &str| t.iter().find(|r| r.topic == name).unwrap().open;
+        assert_eq!((row(ASK_TOPIC), row("hooks")), (3, 0));
+        b.apply(&ev(
+            &lucian,
+            7,
+            "👍",
+            &[&["h", CH], &["e", &a2.id.to_hex()]],
+            40,
+        ));
+        assert_eq!(b.topics()[0].open, 2);
     }
 
     #[test]

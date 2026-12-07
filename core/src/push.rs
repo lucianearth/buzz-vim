@@ -538,7 +538,8 @@ pub fn newest<'a>(events: &'a [Event], subs: &[Value]) -> Option<&'a Event> {
 
 /// The note for `ev`, named from what `store` knows (its author's profile,
 /// its channel's metadata), as tab 0 and the local notifications put it.
-/// `watchers`: whose posts may title themselves "Your turn" / "Dropped out".
+/// `watchers`: whose posts may title themselves "Your turn" / "Dropped out"
+/// / "Ask".
 pub fn note(store: &Store, ev: &Event, watchers: &[String]) -> Note {
     let m = Message::from_event(ev);
     let who = store.name_of(&m.author);
@@ -549,7 +550,7 @@ pub fn note(store: &Store, ev: &Event, watchers: &[String]) -> Note {
     // title carries it, the body the rest. Only the watcher's: anyone else
     // starting a message so is just talking.
     let watcher = watchers.contains(&m.author);
-    let ping = ["Your turn:", "Dropped out:"]
+    let ping = ["Your turn:", "Dropped out:", "Ask:"]
         .into_iter()
         .filter(|_| watcher)
         .find_map(|p| Some((p.trim_end_matches(':'), text.strip_prefix(p)?.trim())));
@@ -950,6 +951,11 @@ mod tests {
         assert_eq!(
             n("Dropped out: stalled 20m"),
             ("Dropped out · #general".into(), "stalled 20m".into())
+        );
+        // An ask's ping (aei ask-watch.py), in the ask's thread.
+        assert_eq!(
+            n("Ask: Prod hurting: relay down"),
+            ("Ask · #general".into(), "Prod hurting: relay down".into())
         );
         let who = store.name_of(&pk(&watcher));
         assert_eq!(

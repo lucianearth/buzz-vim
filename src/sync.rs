@@ -490,7 +490,8 @@ impl Sync {
     }
 
     /// The control channel: its messages for the last `DAYS_BACK` days and
-    /// every reaction to its notes. A live tail follows in `control_tail`.
+    /// every reaction to its notes and ask pings. A live tail follows in
+    /// `control_tail`.
     pub fn load_control(&mut self, channel: &str) {
         self.control_tail(channel, &[]);
         let r = self.relay.clone();
@@ -502,7 +503,8 @@ impl Sync {
         });
     }
 
-    /// New messages in the control channel, and reactions to its notes.
+    /// New messages in the control channel, and reactions to `notes` (its
+    /// notes and ask pings: `Board::reaction_targets`).
     pub fn control_tail(&mut self, channel: &str, notes: &[String]) {
         let _ = self.live.send(Cmd::Sub {
             id: "control".into(),

@@ -436,8 +436,11 @@ pub fn tab(w: &World, channel: &str) -> Tab {
             Reason::Mention | Reason::Dm => (r.at > back).then_some((Flag::Mention, r.at)),
             // A watch row's `at` is the stall's `since`, which can predate
             // his last post; needs::rows already cleared it if he answered
-            // the ping, and a contested row stays until he picks a driver.
-            Reason::Watch(_) | Reason::Contested(_) => Some((Flag::NeedsYou, r.at)),
+            // the ping, a contested row stays until he picks a driver, and
+            // an ask (in #control) until its close rule closes it.
+            Reason::Watch(_) | Reason::Contested(_) | Reason::Ask(_) => {
+                Some((Flag::NeedsYou, r.at))
+            }
         })
         .collect();
     if let Some(at) = wrap_up_done(w.lists, channel).filter(|at| *at > back) {
@@ -459,11 +462,15 @@ pub fn tab(w: &World, channel: &str) -> Tab {
     if mode == ChanMode::Off {
         flags.retain(|(f, _)| *f == Flag::Mention);
         // A contested channel has no header, so it can read Off; its 🚩
-        // stays until he picks a driver.
+        // stays until he picks a driver. #control has no list either: an
+        // open ask's 🚩 stays.
         flags.extend(
             w.rows
                 .iter()
-                .filter(|r| r.channel == channel && matches!(r.reason, Reason::Contested(_)))
+                .filter(|r| {
+                    r.channel == channel
+                        && matches!(r.reason, Reason::Contested(_) | Reason::Ask(_))
+                })
                 .map(|r| (Flag::NeedsYou, r.at)),
         );
     }
@@ -616,7 +623,13 @@ mod tests {
         fn tab(&self, ch: &str) -> Tab {
             let bots = [pk(&self.bot), pk(&self.watcher)];
             let is_bot = |p: &str| bots.iter().any(|b| b == p);
-            let rows = crate::needs::rows(&self.store, &self.lists, is_bot, NOW);
+            let rows = crate::needs::rows(
+                &self.store,
+                &self.lists,
+                &crate::control::Board::default(),
+                is_bot,
+                NOW,
+            );
             tab(
                 &World {
                     store: &self.store,

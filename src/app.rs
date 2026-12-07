@@ -752,7 +752,13 @@ impl App {
     /// The needs rows from what we hold now.
     pub fn needs_rows(&self) -> Vec<Row> {
         let bot = |pk: &str| needs::is_bot(&self.store, &self.agents, &self.checklists, pk);
-        needs::rows(&self.store, &self.checklists, bot, crate::sync::now())
+        needs::rows(
+            &self.store,
+            &self.checklists,
+            &self.control,
+            bot,
+            crate::sync::now(),
+        )
     }
 
     // ---------- channel mode ----------

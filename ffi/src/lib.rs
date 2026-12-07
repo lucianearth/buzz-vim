@@ -486,6 +486,9 @@ pub struct NeedRow {
     /// Opens the row (`follow`): its message in its thread, else the
     /// thread, else the channel.
     pub link: String,
+    /// An open ask's level ("hurting", "waiting", "fyi"); None for the
+    /// other rows.
+    pub level: Option<String>,
 }
 
 /// The Q box as it opens: where the question goes, and what a second tap
@@ -1052,7 +1055,8 @@ impl Client {
         })
     }
 
-    /// What needs an answer, oldest first.
+    /// What needs an answer: open asks by level then newest, then the
+    /// rest oldest first.
     pub fn needs_you(&self) -> Vec<NeedRow> {
         let e = self.engine.lock().unwrap();
         e.needs_rows()
@@ -1070,11 +1074,19 @@ impl Client {
                     e.store.name_of(&r.who)
                 },
                 link: r.link(),
+                level: r.reason.ask_level().map(|l| l.label().into()),
                 key: r.key,
                 text: r.text,
                 at: r.at,
             })
             .collect()
+    }
+
+    /// The highest open ask's level, for the card color: "hurting" (red) >
+    /// "waiting" (amber) > "fyi"; None with no open ask.
+    pub fn ask_level(&self) -> Option<String> {
+        let e = self.engine.lock().unwrap();
+        needs::top_ask(&e.needs_rows()).map(|l| l.label().into())
     }
 
     /// Set a channel's mode ("ideating", "running", "off"), as `M` does in
@@ -1908,7 +1920,7 @@ impl Engine {
 
     fn needs_rows(&self) -> Vec<needs::Row> {
         let bot = |pk: &str| needs::is_bot(&self.store, &self.agents, &self.checklists, pk);
-        needs::rows(&self.store, &self.checklists, bot, now())
+        needs::rows(&self.store, &self.checklists, &self.control, bot, now())
     }
 
     /// The needs rows' data across every channel we're in (see the terminal app's
@@ -2069,6 +2081,10 @@ impl Engine {
                 self.want_profiles(people);
                 self.refresh_sections();
                 self.load_needs();
+                // The open asks are needs rows: read #control from the start.
+                if !self.control_open {
+                    self.load_control();
+                }
             }
             Msg::Channels(Err(e)) => self.notices.push(format!("couldn't load channels: {e}")),
             Msg::Lanes(Ok(evs)) => {

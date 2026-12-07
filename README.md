@@ -29,7 +29,12 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
 - Tabs show the channel's mode (🧠 ideating, 🚀 running, nothing when off) and flash to 🚩 when the channel
   needs you (running: the watcher says so or the wrap-up just finished; ideating: a bot posted after you and
   no agent is working) or to 📣 for a person's @mention or DM. 🚩 outranks 📣. Off channels and DMs show a
-  steady 📣. Running tabs show no unread count. `!` jumps to the next flagged tab, oldest first
+  steady 📣. Running tabs show no unread count. `!` jumps to the next flagged tab, oldest first. An open ask
+  in #control (ask/1) naming you as approver flags the #control tab until its close rule closes it (your 👍/👎 on it or on the
+  watcher's `ask-ping` reply in its thread, your reply in its thread, or a `closed` status reply), and the status line shows the
+  highest open one as `ask: hurting` (red), `ask: waiting` (amber) or `ask: fyi`. A note is an ask only when its details are a
+  JSON object with `level` hurting/waiting/fyi and `what`, `do`, `cost`, `channel`, `link` each non-blank text of at most
+  2000 chars, and it declares an action; any other `ask` note is an ordinary control note, never an open ask
 - `M` the mode picker: `j` `k` or arrows move, `M` advances and wraps, `⏎` sets it (no confirm). Running posts
   a "go" from you @mentioning the list's creator, then, once the relay stores it, flips the header to running
   as the owner with that go; back to ideating flips the header as the owner; a channel
@@ -58,7 +63,8 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
   where two or more lists claim the checklist and the owner hasn't picked a driver shows `contested` with
   their creators, and no list until he does
 - `C` the Control view: the private #control channel's notes (`buzz control publish`, one per topic, day
-  and source; the newest wins, a missing day is a gap). The overview is an ops cockpit: open requests on
+  and source; the newest wins (asks excepted: each stays open until its own close rule closes it), a missing
+  day is a gap). The overview is an ops cockpit: open requests on
   top with their vote keys (a digit votes the picked request, or the only one), a tile per topic (status
   color: ok green, warn amber, page red, no note dim; the newest note's first line; a 14-day sparkline of
   the topic's key metric: hooks cost per useful call, converge held runs, fleet-audit problems, upgrade
@@ -98,7 +104,8 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
 
 The iPhone app (`ios/`, on the same core through `ffi/`) shows each channel's mode in its tab chip the way
 the terminal does: 🧠 ideating, 🚀 running, nothing when off, flashing to 🚩 when the channel needs you or to
-📣 for a person's @mention or DM (🚩 outranks 📣; off channels and DMs hold a steady 📣). Running chips show
+📣 for a person's @mention or DM (🚩 outranks 📣; off channels and DMs hold a steady 📣); an open ask flags the
+#control chip until it closes. Running chips show
 no unread count. Tab 0 is gone: every channel's status line carries ⚑ N, the number of flagged tabs, and
 tapping it opens the next flagged one, oldest first and round again, as `!` does. The mode button at the top, beside the online line, is
 the `M` picker: ideating, running (posts the go, then flips the header to running with it; a channel with no list asks a bot for one) or off, set at once.
@@ -125,7 +132,8 @@ with the push gateway (`Push.gateway` in `ios/App/Push.swift`, App Attest), dele
 key, and publishes a lease (kind 30350, encrypted to the relay) for one thing only: the watcher's messages
 that @mention you. @mentions and DMs from anyone else never push. The push itself says nothing;
 the notification extension fetches the message and shows it: a watcher ping starting `Your turn:` or
-`Dropped out:` is titled `Your turn · #channel` or `Dropped out · #channel`, anything else `#channel · who`. The lease follows the
+`Dropped out:` is titled `Your turn · #channel` or `Dropped out · #channel`, an ask's ping starting `Ask:`
+`Ask · #channel`, anything else `#channel · who`. The lease follows the
 watcher's keys, renews while the app runs, and goes on logout (a logout offline finishes at the next
 launch or foreground: the gateway forgets the relay key, and no new lease goes out before that). While it
 is live the app posts no local notification for a watcher row with its ping out, so nothing comes twice;

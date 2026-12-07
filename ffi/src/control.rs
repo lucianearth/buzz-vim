@@ -788,7 +788,7 @@ impl Engine {
                 }
                 self.control.loaded = true;
                 self.control.error = None;
-                self.control_tail(&self.control.note_ids());
+                self.control_tail(&self.control.reaction_targets());
                 self.want_profiles(want);
             }
             Err(e) => {
@@ -803,9 +803,9 @@ impl Engine {
         if !self.control.apply(ev) {
             return;
         }
-        if control::parse_note(ev).is_some() {
-            // A new note: follow its reactions too.
-            self.control_tail(&self.control.note_ids());
+        if control::follows_reactions(ev) {
+            // A new note or ask ping: follow its reactions too.
+            self.control_tail(&self.control.reaction_targets());
         }
         self.want_profiles([ev.pubkey.to_hex()]);
     }
