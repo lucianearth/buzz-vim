@@ -212,9 +212,15 @@ fn reply_root(ev: &Event) -> Option<String> {
 }
 
 /// A watcher's ping: a kind-9 reply carrying an [`TAG_ASK_PING`] tag (any
-/// value, any author). It counts for the ask at its thread root.
+/// value), signed by the watcher seat ([`crate::checklist::WATCHERS`], aei
+/// ask-watch's key). It counts for the ask at its thread root; anyone
+/// else's look-alike reply is a plain reply, and a reaction on it answers
+/// nothing.
 fn is_ask_ping(ev: &Event) -> bool {
-    ev.kind.as_u16() == 9 && reply_root(ev).is_some() && tag_rows(ev, TAG_ASK_PING).next().is_some()
+    ev.kind.as_u16() == 9
+        && crate::checklist::WATCHERS.contains(&ev.pubkey.to_hex().as_str())
+        && reply_root(ev).is_some()
+        && tag_rows(ev, TAG_ASK_PING).next().is_some()
 }
 
 /// Whether reactions on `ev` matter to the board: a note's, or an ask
@@ -1915,6 +1921,21 @@ mod tests {
         ev(keys, 9, &content, &tags, at)
     }
 
+    /// `ev` as the watcher seat's: same id and fields, its key (the board
+    /// matches the pubkey; nothing here checks the signature).
+    fn as_watcher(ev: Event) -> Event {
+        let watcher = nostr::PublicKey::from_hex(crate::checklist::DEFAULT_WATCHER).unwrap();
+        Event::new(
+            ev.id,
+            watcher,
+            ev.created_at,
+            ev.kind,
+            ev.tags,
+            ev.content,
+            ev.sig,
+        )
+    }
+
     #[test]
     fn an_approvers_reaction_on_an_ask_ping_closes_the_ask() {
         let (bot, watcher, lucian, human) = (
@@ -1936,10 +1957,12 @@ mod tests {
             }
             ev(k, 9, "Ask: x", &tags, at)
         };
-        let ping = reply(&watcher, &ask, true, 20);
+        let ping = as_watcher(reply(&watcher, &ask, true, 20));
         let plain = reply(&bot, &ask, false, 21);
-        let other_ping = reply(&watcher, &other, true, 22);
-        for e in [&ask, &other, &ping, &plain, &other_ping] {
+        let other_ping = as_watcher(reply(&watcher, &other, true, 22));
+        // Tagged ask-ping in the thread, but not the watcher's: a plain reply.
+        let forged = reply(&bot, &ask, true, 23);
+        for e in [&ask, &other, &ping, &plain, &other_ping, &forged] {
             assert!(b.apply(e));
         }
         let open =
@@ -1947,10 +1970,11 @@ mod tests {
         let react = |k: &Keys, on: &Event, emoji: &str, at: u64| {
             ev(k, 7, emoji, &[&["h", CH], &["e", &on.id.to_hex()]], at)
         };
-        // A non-approver's 👍 on the ping, his on a plain reply, his 🎉 off
-        // the actions: still open.
+        // A non-approver's 👍 on the ping, his on a plain reply or a forged
+        // ping, his 🎉 off the actions: still open.
         b.apply(&react(&human, &ping, "👍", 30));
         b.apply(&react(&lucian, &plain, "👍", 31));
+        b.apply(&react(&lucian, &forged, "👍", 31));
         b.apply(&react(&lucian, &ping, "🎉", 32));
         assert_eq!(open(&b).len(), 2);
         // His 👍 on the other ask's ping closes that one only.
@@ -1979,10 +2003,13 @@ mod tests {
             ping.clone(),
             plain.clone(),
             other_ping.clone(),
+            forged.clone(),
         ]);
         got.sort();
         assert_eq!(got, want);
-        assert!(follows_reactions(&ping) && !follows_reactions(&plain));
+        assert!(
+            follows_reactions(&ping) && !follows_reactions(&plain) && !follows_reactions(&forged)
+        );
     }
 
     #[test]
