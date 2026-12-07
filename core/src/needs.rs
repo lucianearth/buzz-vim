@@ -1151,8 +1151,8 @@ mod tests {
         assert!(w.rows().is_empty());
     }
 
-    /// His reaction on the watcher's ping (an `ask-ping` reply in the ask's
-    /// thread) closes the ask as one on the ask would.
+    /// His reaction on the watcher's ping (the watcher seat's `ask-ping`
+    /// reply in the ask's thread) closes the ask as one on the ask would.
     #[test]
     fn his_reaction_on_an_ask_ping_closes_the_ask() {
         let mut w = World::new();
@@ -1168,6 +1168,18 @@ mod tests {
                 t(&["ask-ping", "1"]),
             ],
             NOW - 500,
+        );
+        // Signed as the watcher seat (the only key whose ask-ping counts);
+        // nothing here checks the signature.
+        let seat = nostr::PublicKey::from_hex(crate::checklist::DEFAULT_WATCHER).unwrap();
+        let ping = Event::new(
+            ping.id,
+            seat,
+            ping.created_at,
+            ping.kind,
+            ping.tags,
+            ping.content,
+            ping.sig,
         );
         assert!(w.control.apply(&ping));
         assert_eq!(keys(&w.rows()), ["hurting"]);
