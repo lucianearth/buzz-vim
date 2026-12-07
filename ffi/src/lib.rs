@@ -1074,10 +1074,7 @@ impl Client {
                     e.store.name_of(&r.who)
                 },
                 link: r.link(),
-                level: match r.reason {
-                    needs::Reason::Ask(l) => Some(l.label().into()),
-                    _ => None,
-                },
+                level: r.reason.ask_level().map(|l| l.label().into()),
                 key: r.key,
                 text: r.text,
                 at: r.at,

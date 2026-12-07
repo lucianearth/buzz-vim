@@ -11,9 +11,10 @@
 //! release row only in its thread) or the record moves on; an item row once
 //! the record moves on.
 //!
-//! Asks: each open ask (ask/1, a request note in #control) is a row by its
-//! level, ahead of the rest, until its own close rule closes it
-//! (`control::Board::status`); his posts elsewhere never clear one.
+//! Asks: each open ask (ask/1, a request note in #control) naming him as
+//! approver is a row by its level, ahead of the rest, until its own close
+//! rule closes it (`control::Board::status`); his posts elsewhere never
+//! clear one.
 
 use std::collections::HashMap;
 
@@ -80,6 +81,16 @@ impl Row {
             Reason::Mention => "mention".into(),
             Reason::Dm => "dm".into(),
             Reason::Ask(l) => l.label().into(),
+        }
+    }
+}
+
+impl Reason {
+    /// An open ask's level; None for every other row.
+    pub fn ask_level(&self) -> Option<AskLevel> {
+        match self {
+            Reason::Ask(l) => Some(*l),
+            Reason::Watch(_) | Reason::Contested(_) | Reason::Mention | Reason::Dm => None,
         }
     }
 }
@@ -200,18 +211,17 @@ pub async fn fill_busy_lists(
 
 /// The highest level among the open asks in `rows`: the card's color.
 pub fn top_ask(rows: &[Row]) -> Option<AskLevel> {
-    rows.iter()
-        .filter_map(|r| match r.reason {
-            Reason::Ask(l) => Some(l),
-            _ => None,
-        })
-        .max()
+    rows.iter().filter_map(|r| r.reason.ask_level()).max()
 }
 
-/// One row per open ask on `control`: by level (hurting first), then
-/// newest first.
-fn ask_rows(control: &Board) -> Vec<Row> {
-    let mut asks = control.open_asks();
+/// One row per open ask on `control` that names `op` as an approver (only
+/// those can he close): by level (hurting first), then newest first.
+fn ask_rows(control: &Board, op: &str) -> Vec<Row> {
+    let mut asks: Vec<&crate::control::Note> = control
+        .open_requests()
+        .into_iter()
+        .filter(|n| n.is_ask() && n.approvers.iter().any(|a| a == op))
+        .collect();
     // Newest first already; the sort is stable.
     asks.sort_by_key(|n| std::cmp::Reverse(n.ask_level()));
     asks.into_iter()
@@ -399,7 +409,7 @@ pub fn rows(
         }
     }
     out.sort_by(|a, b| (a.at, &a.key).cmp(&(b.at, &b.key)));
-    let mut asks = ask_rows(control);
+    let mut asks = ask_rows(control, op);
     asks.append(&mut out);
     asks
 }
@@ -946,6 +956,19 @@ mod tests {
         /// `who` raises an ask at `level`, approver: the operator.
         fn ask(&mut self, who: &Keys, level: &str, what: &str, at: u64) -> String {
             let op = World::pk(&self.op);
+            self.ask_to(who, &op, level, what, at)
+        }
+
+        /// `who` raises an ask at `level` naming `approver` (pubkey hex).
+        fn ask_to(
+            &mut self,
+            who: &Keys,
+            approver: &str,
+            level: &str,
+            what: &str,
+            at: u64,
+        ) -> String {
+            let op = approver.to_string();
             let d = serde_json::json!({"level": level, "what": what, "do": "say go",
                 "cost": "the lane waits", "channel": CH, "link": format!("buzz://message?channel={CH}")});
             let content = format!(
@@ -1086,5 +1109,37 @@ mod tests {
         assert_eq!(top_ask(&r), Some(AskLevel::Hurting));
         w.react(&op, &hurt, "👍", NOW - 10);
         assert_eq!(top_ask(&w.rows()), Some(AskLevel::Waiting));
+    }
+
+    /// Only an ask naming him as approver is his: he could never close
+    /// another, so it would hold the flag for the whole read window.
+    #[test]
+    fn an_ask_he_does_not_approve_is_no_row() {
+        let mut w = World::new();
+        let (bot, human) = (w.bot.clone(), w.human.clone());
+        let other = World::pk(&human);
+        w.ask_to(&bot, &other, "hurting", "not his", NOW - 100);
+        assert!(w.rows().is_empty());
+        assert_eq!(top_ask(&w.rows()), None);
+    }
+
+    /// A reaction or reply dated before the ask doesn't close it.
+    #[test]
+    fn closes_dated_before_the_ask_do_not_count() {
+        let mut w = World::new();
+        let (op, bot) = (w.op.clone(), w.bot.clone());
+        let id = w.ask(&bot, "waiting", "Ship it?", NOW - 600);
+        w.react(&op, &id, "👍", NOW - 700);
+        w.ctl_reply(&op, &id, "yes", &[], NOW - 650);
+        w.ctl_reply(
+            &bot,
+            &id,
+            "x",
+            &["control-status", "closed", "done"],
+            NOW - 601,
+        );
+        assert_eq!(keys(&w.rows()), ["waiting"]);
+        w.react(&op, &id, "👍", NOW - 600);
+        assert!(w.rows().is_empty());
     }
 }

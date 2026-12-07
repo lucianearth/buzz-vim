@@ -367,9 +367,14 @@ impl Board {
             let e = by.entry(n.topic.clone()).or_default();
             e.0.insert(n.day.clone().unwrap_or_default());
             e.1.insert(n.source.clone().unwrap_or_default());
-            if n.is_request() && self.status(n).status.as_deref() == Some("open") {
+            if n.is_request() && !n.is_ask() && self.status(n).status.as_deref() == Some("open") {
                 e.2 += 1;
             }
+        }
+        // Asks count one by one: several from a source on a day each stay
+        // open until their own close rule closes them.
+        for n in self.open_requests().into_iter().filter(|n| n.is_ask()) {
+            by.entry(n.topic.clone()).or_default().2 += 1;
         }
         by.into_iter()
             .map(|(topic, (days, sources, open))| TopicRow {
@@ -454,9 +459,6 @@ impl Board {
     /// the 04:00 stage replaces yesterday's offer with today's). Another
     /// author's note never supersedes one.
     pub fn superseded_by(&self, note: &Note) -> Option<&Note> {
-        if note.is_ask() {
-            return None;
-        }
         let (Some(d), Some(s)) = (note.day.as_deref(), note.source.as_deref()) else {
             return None;
         };
@@ -523,12 +525,14 @@ impl Board {
     /// approver's reaction with a declared action's emoji (outcome: the
     /// action), an approver's plain reply in its thread (`answered`), a
     /// `control-status closed <outcome>` reply by the author or an
-    /// approver. Otherwise open. Posts anywhere else never close it.
+    /// approver. Otherwise open. Posts anywhere else, and closes dated
+    /// before the note, never close it.
     fn ask_status(&self, note: &Note) -> Status {
         let approver = |by: &str| note.approvers.iter().any(|a| a == by);
+        // A close dated before the note can't be about it.
         let mut closes: Vec<(u64, &str, String)> = vec![];
         for (id, r) in self.reactions.get(&note.id).into_iter().flatten() {
-            if !approver(&r.by) {
+            if !approver(&r.by) || r.at < note.created_at {
                 continue;
             }
             let emoji = ask_emoji(&r.emoji);
@@ -537,6 +541,9 @@ impl Board {
             }
         }
         for r in self.replies.get(&note.id).into_iter().flatten() {
+            if r.at < note.created_at {
+                continue;
+            }
             let outcome = match &r.status {
                 Some((s, o)) if s == "closed" && (r.by == note.author || approver(&r.by)) => {
                     o.clone().unwrap_or_else(|| "closed".into())
@@ -559,17 +566,6 @@ impl Board {
                 by_event: None,
             },
         }
-    }
-
-    /// Open asks, newest first.
-    pub fn open_asks(&self) -> Vec<&Note> {
-        let mut v: Vec<&Note> = self
-            .notes
-            .values()
-            .filter(|n| n.is_ask() && self.status(n).status.as_deref() == Some("open"))
-            .collect();
-        v.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
-        v
     }
 
     /// Whether `me` may vote `action` on `note`, and why not.
@@ -1281,7 +1277,8 @@ impl Board {
 
     /// Requests still open, newest first: not closed, and not superseded
     /// (`superseded_by`) by a newer note for their day or a newer request
-    /// from the same author, topic and source.
+    /// from the same author, topic and source. An ask is open until its own
+    /// close rule closes it ([`Board::ask_status`]).
     pub fn open_requests(&self) -> Vec<&Note> {
         let mut v: Vec<&Note> = self
             .notes
@@ -1825,6 +1822,48 @@ mod tests {
                 .unwrap_err(),
             "the request is closed (approve)"
         );
+    }
+
+    /// Several asks from one source on one day each count on the first
+    /// screen (`latest` keeps one note per topic, day and source).
+    #[test]
+    fn topics_count_every_open_ask() {
+        let (bot, lucian) = (Keys::generate(), Keys::generate());
+        let op = lucian.public_key().to_hex();
+        let mut b = Board::new(CH);
+        let ask = |at: u64| {
+            ev(
+                &bot,
+                9,
+                "Waiting on you: x",
+                &[
+                    &["h", CH],
+                    &[TAG_TOPIC, ASK_TOPIC],
+                    &[TAG_DAY, "2026-12-07"],
+                    &[TAG_SOURCE, "taskbot"],
+                    &[TAG_ACTION, "go", "👍"],
+                    &[TAG_APPROVER, &op],
+                    &[TAG_STATUS, "open"],
+                ],
+                at,
+            )
+        };
+        let (a1, a2, a3) = (ask(10), ask(20), ask(30));
+        for e in [&a1, &a2, &a3] {
+            b.apply(e);
+        }
+        b.apply(&note(&bot, "2026-12-07", "build-box", 5, &details(1), &[]));
+        let t = b.topics();
+        let row = |name: &str| t.iter().find(|r| r.topic == name).unwrap().open;
+        assert_eq!((row(ASK_TOPIC), row("hooks")), (3, 0));
+        b.apply(&ev(
+            &lucian,
+            7,
+            "👍",
+            &[&["h", CH], &["e", &a2.id.to_hex()]],
+            40,
+        ));
+        assert_eq!(b.topics()[0].open, 2);
     }
 
     #[test]
