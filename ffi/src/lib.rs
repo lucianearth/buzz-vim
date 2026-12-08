@@ -2809,16 +2809,31 @@ impl Engine {
 }
 
 /// What one message may draw in a list. SwiftUI draws each text and code
-/// block whole, off screen too (the lists aren't lazy), at about 4 KB per
-/// character on a 3x phone, and a code block scrolls sideways at its
-/// longest line: #control's `control-details` fences (300 lines of 1400
-/// columns) made one tab ask for gigabytes, and jetsam killed the app
-/// seconds after launch (build 48, 2026-12-08).
+/// block whole, at about 4 KB per character on a 3x phone, and a code
+/// block scrolls sideways at its longest line: #control's
+/// `control-details` fences (300 lines of 1400 columns) made one tab ask
+/// for gigabytes, and jetsam killed the app seconds after launch (build
+/// 48, 2026-12-08). The lists are lazy now, so this bounds one row.
 const CODE_LINES: usize = 30;
 const CODE_COLS: usize = 120;
 const TEXT_CHARS: usize = 3000;
-/// Characters across all of a message's text and code segments.
+/// The budget across all of a message's text and code segments, in
+/// characters as [`cost`] counts them.
 const MESSAGE_CHARS: usize = 6000;
+/// A line costs at least this many characters, however short: it is as
+/// tall as a full one, so 3000 newlines can't draw 3000 lines.
+const LINE_MIN: usize = 40;
+/// What a code block's frame (padding, label, gap) costs on top of its
+/// lines: many one-character blocks can't draw a tall row either.
+const BLOCK_MIN: usize = 2 * LINE_MIN;
+
+/// What `text` costs to draw: each line its characters, at least
+/// [`LINE_MIN`].
+fn cost(text: &str) -> usize {
+    text.split('\n')
+        .map(|l| (l.chars().count() + 1).max(LINE_MIN))
+        .sum()
+}
 
 /// Cut `segs` down to the limits above; text and code past the budget go
 /// (pq cards stay). True when anything was cut.
@@ -2830,12 +2845,12 @@ fn clip(segs: &mut Vec<Segment>) -> bool {
             Segment::Text { text } if left > 0 => {
                 let (t, c) = clip_text(text, TEXT_CHARS.min(left));
                 *text = t;
-                (text.chars().count(), c)
+                (cost(text), c)
             }
             Segment::Code { body, .. } if left > 0 => {
-                let (b, c) = clip_code(body, left);
+                let (b, c) = clip_code(body, left.saturating_sub(BLOCK_MIN));
                 *body = b;
-                (body.chars().count(), c)
+                (cost(body) + BLOCK_MIN, c)
             }
             Segment::Text { .. } | Segment::Code { .. } => {
                 cut = true;
@@ -2850,10 +2865,27 @@ fn clip(segs: &mut Vec<Segment>) -> bool {
     cut
 }
 
-/// The first `max` characters, ending at a line or word break when one is
-/// near, then "…".
+/// What fits in `max` as [`cost`] counts it (each line at least
+/// [`LINE_MIN`]), ending at a line or word break when one is near, then
+/// "…".
 fn clip_text(text: &str, max: usize) -> (String, bool) {
-    let Some((end, _)) = text.char_indices().nth(max) else {
+    let mut spent = 0;
+    let mut line = 0;
+    let mut end = None;
+    for (i, ch) in text.char_indices() {
+        spent += 1;
+        line += 1;
+        if ch == '\n' {
+            // The line ends: charge it up to a full one.
+            spent += LINE_MIN.saturating_sub(line);
+            line = 0;
+        }
+        if spent > max {
+            end = Some(i);
+            break;
+        }
+    }
+    let Some(end) = end else {
         return (text.to_string(), false);
     };
     let head = &text[..end];
@@ -2874,7 +2906,7 @@ fn clip_code(body: &str, max: usize) -> (String, bool) {
     let mut n = 0;
     for line in body.lines().take(CODE_LINES) {
         let (l, c) = clip_text(line, CODE_COLS);
-        n += l.chars().count() + 1;
+        n += (l.chars().count() + 1).max(LINE_MIN);
         if n > max {
             cut = true;
             break;
@@ -3056,6 +3088,48 @@ mod tests {
         let mut short = segments("hi\n```\nlet a = 1;\n```");
         assert!(!clip(&mut short));
         assert!(matches!(&short[1], Segment::Code { body, .. } if body == "let a = 1;"));
+    }
+
+    /// Rows a message draws, as the list lays them out: each text line,
+    /// each code line, and a code block's frame as two more.
+    fn drawn_lines(segs: &[Segment]) -> usize {
+        segs.iter()
+            .map(|s| match s {
+                Segment::Text { text } => text.split('\n').count(),
+                Segment::Code { body, .. } => body.split('\n').count() + 2,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Characters alone don't bound a row's height: 5000 newlines, or 2000
+    /// one-character code blocks, are few characters and very tall. Each
+    /// line and block is charged a minimum, so the drawn lines stay near
+    /// MESSAGE_CHARS / LINE_MIN.
+    #[test]
+    fn a_tall_message_of_short_lines_is_bounded_too() {
+        let most = MESSAGE_CHARS / LINE_MIN + 2;
+        let mut lines = segments(&"a\n".repeat(5000));
+        assert!(clip(&mut lines));
+        let n = drawn_lines(&lines);
+        assert!(n <= TEXT_CHARS / LINE_MIN + 2, "{n}");
+        let mut blocks = segments(&"```\nx\n```\n".repeat(2000));
+        assert!(clip(&mut blocks));
+        let n = drawn_lines(&blocks);
+        assert!(n <= most, "{n}");
+        assert!(blocks.len() < 100, "{}", blocks.len());
+        let mut mixed = segments(&"t\n```\n\n\n\n```\n".repeat(2000));
+        assert!(clip(&mut mixed));
+        let n = drawn_lines(&mixed);
+        assert!(n <= most, "{n}");
+        // An ordinary list of short lines still shows whole.
+        let list = (1..=40)
+            .map(|i| format!("- item {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut ok = segments(&list);
+        assert!(!clip(&mut ok));
+        assert!(matches!(&ok[..], [Segment::Text { text }] if *text == list));
     }
 
     #[test]
