@@ -9,6 +9,8 @@ struct ChannelView: View {
     @Environment(\.theme) private var theme
     @State private var edges = Edges()
     @State private var fling = Fling()
+    @State private var full: FullOf?
+    @State private var viewer: Viewer?
 
     var body: some View {
         let _ = model.version
@@ -38,7 +40,8 @@ struct ChannelView: View {
                     }
                     ForEach(tl.messages, id: \.id) { m in
                         MessageRow(client: client, channel: channel, message: m, showReplies: true,
-                                   latest: m.id == tl.latest)
+                                   latest: m.id == tl.latest,
+                                   showFull: { full = FullOf(id: $0) }, showImages: { viewer = $0 })
                             .equatable()
                             .contentShape(Rectangle())
                             .onTapGesture(count: 2) { client.thumbsUp(target: m.id) }
@@ -87,15 +90,19 @@ struct ChannelView: View {
             .safeAreaInset(edge: .bottom) {
                 ComposeBar(client: client, channel: channel, root: nil, hint: "write…")
             }
+            .modifier(Covers(client: client, channel: channel, full: $full, viewer: $viewer))
         }
     }
 
     private func scrollToTarget(_ proxy: ScrollViewProxy) {
         guard let t = model.scrollTarget, t.channel == channel else { return }
         model.scrollTarget = nil
-        // After a tab swipe settles.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(t.id, anchor: .top) }
+        // After a tab swipe settles, and again: the lazy list guesses the
+        // height of rows it hasn't drawn, so the first jump can land short.
+        for delay in [0.3, 0.6, 0.9] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(t.id, anchor: .top) }
+            }
         }
     }
 }
@@ -263,10 +270,12 @@ struct MessageRow: View, Equatable {
     let showReplies: Bool
     /// The newest activity here: marked so it's easy to find.
     var latest = false
+    /// Over the list, not the row ([`Covers`]): a shortened message whole,
+    /// by id; the message's images full screen.
+    var showFull: (String) -> Void = { _ in }
+    var showImages: (Viewer) -> Void = { _ in }
     @Environment(\.theme) private var theme
     @Environment(Model.self) private var model
-    @State private var viewer: Viewer?
-    @State private var showFull = false
 
     var body: some View {
         let m = message
@@ -324,14 +333,15 @@ struct MessageRow: View, Equatable {
                     Text("shortened · show all")
                         .font(.small)
                         .foregroundStyle(theme.accent)
-                        .onTapGesture { showFull = true }
+                        .accessibilityAddTraits(.isButton)
+                        .onTapGesture { showFull(m.id) }
                 }
                 let images = m.media.filter { $0.mime.hasPrefix("image/") || $0.mime.isEmpty }
                 ForEach(Array(images.enumerated()), id: \.offset) { i, x in
                     RelayImage(client: client, url: x.url, width: x.width, height: x.height)
                         .frame(maxHeight: 260)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
-                        .onTapGesture { viewer = Viewer(urls: images.map(\.url), start: i) }
+                        .onTapGesture { showImages(Viewer(urls: images.map(\.url), start: i)) }
                 }
                 if m.state == .failed {
                     Text("not sent · tap to send again")
@@ -367,16 +377,6 @@ struct MessageRow: View, Equatable {
                 }
             }
             .opacity(m.state == .sending ? 0.55 : 1)
-            .fullScreenCover(item: $viewer) { v in
-                ImagePager(client: client, viewer: v)
-            }
-            .sheet(isPresented: $showFull) {
-                // Fetched as the sheet opens: the list doesn't carry it.
-                FullText(text: client.fullText(channel: channel, id: m.id) ?? "")
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
-                    .modifier(Themed())
-            }
         }
     }
 
@@ -386,6 +386,36 @@ struct MessageRow: View, Equatable {
             return nil
         }.joined(separator: " ")
         return "\(m.authorName) " + t.trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+    }
+}
+
+/// A message id, for the "show all" sheet.
+struct FullOf: Identifiable {
+    let id: String
+}
+
+/// What a row opens, presented by its list: a shortened message whole
+/// (its text fetched as the sheet opens: the list doesn't carry it), its
+/// images full screen. Not on the row: a lazy list drops a row that
+/// scrolls away (a new message scrolls to the end under the sheet), and
+/// a presentation on a dropped row goes with it.
+struct Covers: ViewModifier {
+    let client: Client
+    let channel: String
+    @Binding var full: FullOf?
+    @Binding var viewer: Viewer?
+
+    func body(content: Content) -> some View {
+        content
+            .fullScreenCover(item: $viewer) { v in
+                ImagePager(client: client, viewer: v)
+            }
+            .sheet(item: $full) { f in
+                FullText(text: client.fullText(channel: channel, id: f.id) ?? "")
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .modifier(Themed())
+            }
     }
 }
 

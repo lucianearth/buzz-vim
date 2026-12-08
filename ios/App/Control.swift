@@ -830,6 +830,7 @@ private struct NotePage: View {
                     Text("shortened · show all")
                         .font(.small)
                         .foregroundStyle(theme.accent)
+                        .accessibilityAddTraits(.isButton)
                         .onTapGesture { full = all }
                 }
             }

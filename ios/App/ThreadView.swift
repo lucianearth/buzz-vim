@@ -20,6 +20,8 @@ struct ThreadView: View {
     @State private var position = ScrollPosition(idType: String.self)
     @State private var edges = Edges()
     @State private var fling = Fling()
+    @State private var full: FullOf?
+    @State private var viewer: Viewer?
 
     var body: some View {
         let _ = model.version
@@ -34,7 +36,8 @@ struct ThreadView: View {
                         ForEach(tl.messages, id: \.id) { m in
                             MessageRow(client: client, channel: route.channel, root: route.root, message: m,
                                        showReplies: false,
-                                       latest: m.id == tl.latest)
+                                       latest: m.id == tl.latest,
+                                       showFull: { full = FullOf(id: $0) }, showImages: { viewer = $0 })
                                 .equatable()
                                 .contentShape(Rectangle())
                                 .onTapGesture(count: 2) { client.thumbsUp(target: m.id) }
@@ -97,6 +100,7 @@ struct ThreadView: View {
         .safeAreaInset(edge: .bottom) {
             ComposeBar(client: client, channel: route.channel, root: route.root, hint: "reply…")
         }
+        .modifier(Covers(client: client, channel: route.channel, full: $full, viewer: $viewer))
         // Open (load, mark read) only while its tab is on screen.
         .onChange(of: active, initial: true) { was, now in
             if now {
