@@ -277,8 +277,13 @@ pub struct ControlNote {
     pub chart_days: Vec<String>,
     pub charts: Vec<ControlChart>,
     pub tables: Vec<ControlTable>,
-    /// Any other schema: the details as pretty JSON.
+    /// Any other schema: the details as pretty JSON, cut to what a code
+    /// block in a message row may draw ([`crate::clip`]).
     pub details_json: Option<String>,
+    /// All of it when `details_json` was cut, for the "show all" view: a
+    /// `control-details` fence of 300 lines of 1400 columns, drawn whole
+    /// in a code block, takes gigabytes.
+    pub details_full: Option<String>,
     pub details_error: Option<String>,
     /// Files on the note, by name.
     pub files: Vec<String>,
@@ -652,6 +657,14 @@ fn flow_tables(d: &Value) -> Vec<ControlTable> {
     .collect()
 }
 
+/// Pretty JSON as the note page draws it, and all of it when that was cut.
+fn details_view(json: &str) -> (String, Option<String>) {
+    match crate::clip_code(json, crate::MESSAGE_CHARS) {
+        (shown, true) => (shown, Some(json.to_string())),
+        (_, false) => (json.to_string(), None),
+    }
+}
+
 pub(crate) fn note(
     board: &Board,
     n: &Note,
@@ -668,6 +681,12 @@ pub(crate) fn note(
         control::flow_charts(board, &source, n)
     } else {
         (vec![], vec![])
+    };
+    let details = match &n.details {
+        Ok(d) if !hooks && !flow => serde_json::to_string_pretty(d)
+            .ok()
+            .map(|j| details_view(&j)),
+        _ => None,
     };
     ControlNote {
         id: n.id.clone(),
@@ -724,10 +743,8 @@ pub(crate) fn note(
             Ok(d) if flow => flow_tables(d),
             _ => vec![],
         },
-        details_json: match &n.details {
-            Ok(d) if !hooks && !flow => serde_json::to_string_pretty(d).ok(),
-            _ => None,
-        },
+        details_json: details.as_ref().map(|(shown, _)| shown.clone()),
+        details_full: details.and_then(|(_, full)| full),
         details_error: n.details.as_ref().err().cloned(),
         files: n
             .media
@@ -893,6 +910,27 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `control-details` fence of 300 lines of 1400 columns (as in
+    /// #control on 2026-12-08) drew whole on the note page; now it draws
+    /// what a message's code block may, and the whole text rides along.
+    #[test]
+    fn huge_details_draw_a_bounded_block() {
+        let rows: Vec<Value> = (0..300)
+            .map(|i| serde_json::json!({ "i": i, "k": "x".repeat(1400) }))
+            .collect();
+        let json = serde_json::to_string_pretty(&Value::Array(rows)).unwrap();
+        let (shown, full) = details_view(&json);
+        assert!(shown.lines().count() <= crate::CODE_LINES + 1);
+        assert!(
+            shown
+                .lines()
+                .all(|l| l.chars().count() <= crate::CODE_COLS + 1)
+        );
+        assert_eq!(full.as_deref(), Some(json.as_str()));
+        let small = "{\n  \"held_n\": 1\n}";
+        assert_eq!(details_view(small), (small.to_string(), None));
+    }
     use buzz_vim_core::control::{
         DETAILS_FENCE, TAG_ACTION, TAG_APPROVER, TAG_DAY, TAG_SCHEMA, TAG_SOURCE, TAG_STATUS,
         TAG_TOPIC,
@@ -1266,6 +1304,7 @@ mod tests {
             }]
         );
         assert!(r.details_json.as_deref().unwrap().contains("\"held_n\": 1"));
+        assert_eq!(r.details_full, None);
         assert!(r.charts.is_empty() && r.gauges.is_empty() && r.tables.is_empty());
         assert_eq!(
             r.link,

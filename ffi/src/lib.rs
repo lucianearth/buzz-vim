@@ -2834,12 +2834,12 @@ impl Engine {
 /// `control-details` fences (300 lines of 1400 columns) made one tab ask
 /// for gigabytes, and jetsam killed the app seconds after launch (build
 /// 48, 2026-12-08). The lists are lazy now, so this bounds one row.
-const CODE_LINES: usize = 30;
-const CODE_COLS: usize = 120;
+pub(crate) const CODE_LINES: usize = 30;
+pub(crate) const CODE_COLS: usize = 120;
 const TEXT_CHARS: usize = 3000;
 /// The budget across all of a message's text and code segments, in
 /// characters as [`cost`] counts them.
-const MESSAGE_CHARS: usize = 6000;
+pub(crate) const MESSAGE_CHARS: usize = 6000;
 /// A line costs at least this many characters, however short: it is as
 /// tall as a full one, so 3000 newlines can't draw 3000 lines.
 const LINE_MIN: usize = 40;
@@ -2919,7 +2919,7 @@ fn clip_text(text: &str, max: usize) -> (String, bool) {
 
 /// At most [`CODE_LINES`] lines of [`CODE_COLS`] columns, and `max`
 /// characters in all.
-fn clip_code(body: &str, max: usize) -> (String, bool) {
+pub(crate) fn clip_code(body: &str, max: usize) -> (String, bool) {
     let total = body.lines().count();
     let mut cut = false;
     let mut out: Vec<String> = vec![];
