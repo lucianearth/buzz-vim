@@ -69,9 +69,14 @@ struct ThreadView: View {
                 .onScrollGeometryChange(for: Edges.self, of: Edges.init) { _, now in edges = now }
                 .modifier(StayDown(name: "thread \(route.root)", fling: fling, on: route.focus == nil,
                                    rows: !tl.messages.isEmpty) {
-                    jump(RowJump.last(tl), .bottom)
-                } heal: { top in
-                    jump(top ? tl.messages.first?.id : RowJump.last(tl), top ? .top : .bottom)
+                    jump(RowJump.last(tl), .bottom, again: false)
+                } heal: { to in
+                    let held: UnitPoint = route.focus == nil ? .bottom : .top
+                    switch to {
+                    case .kept: jump(position.viewID(type: String.self) ?? RowJump.last(tl), held)
+                    case .first: jump(tl.messages.first?.id, .top)
+                    case .last: jump(RowJump.last(tl), .bottom)
+                    }
                 })
                 .overlay(alignment: .bottomTrailing) {
                     EdgeButtons(edges: edges) { top in
@@ -100,6 +105,7 @@ struct ThreadView: View {
                     // Opened on a reply by the bell key: stay on it.
                     guard route.focus == nil else { return }
                     if old != nil, edges.bottom, let id = RowJump.last(tl) {
+                        fling.jumps += 1
                         withAnimation(.easeOut(duration: 0.2)) { position.scrollTo(id: id, anchor: .bottom) }
                     } else {
                         jump(RowJump.last(tl), .bottom)
@@ -153,7 +159,7 @@ struct ThreadView: View {
         for delay in [0.05, 0.35, 0.7] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 if fling.busy { return }
-                RowJump.now { position.scrollTo(id: f, anchor: .top) }
+                jump(f, .top, again: false)
             }
         }
     }

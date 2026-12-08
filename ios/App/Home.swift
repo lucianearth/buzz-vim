@@ -322,7 +322,7 @@ struct Home: View {
     private func page(_ id: String, _ label: String) -> some View {
         ZStack {
             let thread = threads[id]
-            ChannelView(client: client, channel: id) { root in
+            ChannelView(client: client, channel: id, covered: thread != nil) { root in
                 show(id, Route(channel: id, root: root))
             }
             .opacity(thread == nil ? 1 : 0)

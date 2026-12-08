@@ -5,6 +5,9 @@ import UIKit
 struct ChannelView: View {
     let client: Client
     let channel: String
+    /// A thread is open over it (the page keeps it underneath): no heal,
+    /// so going back finds it where it was.
+    var covered = false
     let openThread: (String) -> Void
     @Environment(Model.self) private var model
     @Environment(\.theme) private var theme
@@ -76,10 +79,14 @@ struct ChannelView: View {
         .scrollPosition($position, anchor: .bottom)
         .scrollDismissesKeyboard(.interactively)
         .onScrollGeometryChange(for: Edges.self, of: Edges.init) { _, now in edges = now }
-        .modifier(StayDown(name: channel, fling: fling, rows: !tl.messages.isEmpty) {
-            jump(RowJump.last(tl), .bottom)
-        } heal: { top in
-            jump(top ? RowJump.first(tl) : RowJump.last(tl), top ? .top : .bottom)
+        .modifier(StayDown(name: channel, fling: fling, rows: !tl.messages.isEmpty, watch: !covered) {
+            jump(RowJump.last(tl), .bottom, again: false)
+        } heal: { to in
+            switch to {
+            case .kept: jump(position.viewID(type: String.self) ?? RowJump.last(tl), .bottom)
+            case .first: jump(RowJump.first(tl), .top)
+            case .last: jump(RowJump.last(tl), .bottom)
+            }
         })
         .onAppear {
             guard !opened else { return }
@@ -90,6 +97,7 @@ struct ChannelView: View {
             // At the bottom, the new row slides in: a short way, over
             // drawn rows. From further up, or the first rows loading, a jump.
             if old != nil, edges.bottom, let id = RowJump.last(tl) {
+                fling.jumps += 1
                 withAnimation(.easeOut(duration: 0.2)) { position.scrollTo(id: id, anchor: .bottom) }
             } else {
                 jump(RowJump.last(tl), .bottom)
@@ -101,7 +109,8 @@ struct ChannelView: View {
         // the bottom anchor keeps you where you were.
         .onChange(of: tl.messages.first?.id) { old, _ in
             guard !edges.bottom, let old, tl.messages.contains(where: { $0.id == old }) else { return }
-            RowJump.now { position.scrollTo(id: old, anchor: .top) }
+            // Not back to the spinner by a re-scroll of ↑ still pending.
+            jump(old, .top, again: false)
         }
         // The bell key landed here: that message at the top.
         .onChange(of: model.scrollTarget?.id) { _, _ in scrollToTarget() }
@@ -130,10 +139,12 @@ struct ChannelView: View {
         // After a tab swipe settles, and again: the first jump lands on
         // guessed heights. By id, without an animation: an animated jump
         // over rows not drawn yet ends on a guessed offset.
+        // Each one cancels re-scrolls still pending from an earlier jump
+        // (to the last row, as the channel's first rows load).
         for delay in [0.3, 0.6, 0.9] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 if fling.busy { return }
-                RowJump.now { position.scrollTo(id: t.id, anchor: .top) }
+                jump(t.id, .top, again: false)
             }
         }
     }
@@ -167,15 +178,18 @@ enum RowJump {
     }
 
     /// To `id` at once, and (`again`) twice more as the rows drawn on
-    /// arrival get measured, unless a finger has taken the list by then.
+    /// arrival get measured, unless a finger has taken the list or another
+    /// jump (`fling.jumps`) has been made by then.
     static func to(_ id: String, anchor: UnitPoint, position: Binding<ScrollPosition>, fling: Fling,
                    again: Bool = true) {
         fling.stop()
+        fling.jumps += 1
+        let n = fling.jumps
         now { position.wrappedValue.scrollTo(id: id, anchor: anchor) }
         guard again else { return }
         for delay in [0.15, 0.4] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                if fling.busy { return }
+                if fling.busy || fling.jumps != n { return }
                 now { position.wrappedValue.scrollTo(id: id, anchor: anchor) }
             }
         }
@@ -214,10 +228,15 @@ struct StayDown: ViewModifier {
     var on = true
     /// The list has rows to show.
     var rows = true
+    /// Heal it: false while it is hidden under a thread.
+    var watch = true
     let down: () -> Void
-    /// Back onto a row: the first (true) or the last.
-    let heal: (_ top: Bool) -> Void
+    let heal: (_ to: Heal) -> Void
     @State private var blank = Blank()
+
+    /// Where a heal goes: the row the list was holding (its scroll
+    /// position), else the first or the last row.
+    enum Heal { case kept, first, last }
 
     private struct Box: Equatable {
         var bottom: Bool
@@ -243,7 +262,7 @@ struct StayDown: ViewModifier {
     func body(content: Content) -> some View {
         // The latest closures: a heal a quarter second from now must aim
         // at the rows as they are then.
-        let _ = blank.set(name: name, fling: fling, rows: rows, heal: heal)
+        let _ = blank.set(name: name, fling: fling, rows: rows && watch, heal: heal)
         content
             .onScrollGeometryChange(for: Box.self, of: Box.init) { old, now in
                 if now.past != old.past {
@@ -269,17 +288,20 @@ struct StayDown: ViewModifier {
                 blank.none = none
                 blank.watch()
             }
+            .onChange(of: rows && watch) { _, _ in blank.watch() }
+            // Its page swiped into view in the tab pager: look again.
+            .onScrollVisibilityChange(threshold: 0.5) { _ in blank.watch() }
     }
 }
 
 /// StayDown's blank watch. A class, so a check a quarter second later
 /// reads the list as it is then. It cannot loop: three heals per blank
-/// (the third aims at the other end), six in any ten seconds, then it
-/// logs that it gave up and waits for rows to show again.
+/// (the row it held, then the near end, then the other end), six in any
+/// ten seconds, then it logs that it gave up and waits for rows again.
 private final class Blank {
     private var name = ""
     private var fling: Fling?
-    private var heal: (Bool) -> Void = { _ in }
+    private var heal: (StayDown.Heal) -> Void = { _ in }
     private var rows = false
     var past = false
     var above = false
@@ -295,7 +317,7 @@ private final class Blank {
 
     private var stuck: Bool { rows && (past || none) }
 
-    func set(name: String, fling: Fling, rows: Bool, heal: @escaping (Bool) -> Void) {
+    func set(name: String, fling: Fling, rows: Bool, heal: @escaping (StayDown.Heal) -> Void) {
         self.name = name
         self.fling = fling
         self.rows = rows
@@ -314,7 +336,11 @@ private final class Blank {
             gaveUp = false
             return
         }
-        if !pending { later(episode) }
+        // A new look, on a new event: the minute of waiting starts over.
+        if !pending {
+            waits = 0
+            later(episode)
+        }
     }
 
     private func later(_ e: Int) {
@@ -344,9 +370,14 @@ private final class Blank {
         }
         tries += 1
         heals.append(now)
-        let top = tries == 3 ? !above : above
-        scrollLog.info("\(self.name, privacy: .public): healing (\(self.past ? "past the content" : "no row on screen", privacy: .public)), try \(self.tries), to the \(top ? "first" : "last", privacy: .public) row")
-        heal(top)
+        let to: StayDown.Heal
+        switch tries {
+        case 1: to = .kept
+        case 2: to = above ? .first : .last
+        default: to = above ? .last : .first
+        }
+        scrollLog.info("\(self.name, privacy: .public): healing (\(self.past ? "past the content" : "no row on screen", privacy: .public)), try \(self.tries), to the \(String(describing: to), privacy: .public) row")
+        heal(to)
         // And look again once the jump has landed.
         later(e)
     }
@@ -439,6 +470,8 @@ struct JumpChip: View {
 /// scrollTo is overridden by it and the top/bottom buttons go nowhere.
 final class Fling {
     weak var view: UIScrollView?
+    /// Jumps made: a re-scroll still pending from an older one stands down.
+    var jumps = 0
 
     /// A finger on the list, or a fling still running.
     var busy: Bool {
