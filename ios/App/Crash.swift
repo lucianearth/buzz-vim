@@ -3,17 +3,18 @@ import MetricKit
 import UIKit
 import os
 
-/// Crash self-reporting. Everything lives under Application Support/crash:
-/// `live/` is this run's: `running` (set in the foreground, so still there
-/// after a crash or kill), `crumbs` (the last 60 breadcrumbs) and
-/// `panic.txt` (Rust). `pending/<uuid>/` holds reports waiting to be
+/// Crash self-reporting. Everything lives under Documents/crash, which the
+/// Files app shows (On My iPhone › Buzz Vim), so a report can be shared by
+/// hand when the app dies before it can post one. `live/` is this run's:
+/// `running` (set in the foreground, so still there after a crash or kill),
+/// `crumbs` (the last 60 breadcrumbs) and `panic.txt` (Rust). `pending/<uuid>/` holds reports waiting to be
 /// posted. MetricKit hands over crash and hang diagnostics on the launch
 /// after they happen, and exit-reason counts once a day; each payload
 /// becomes its own report.
 final class Crash: NSObject, MXMetricManagerSubscriber {
     static let shared = Crash()
 
-    let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("crash", isDirectory: true)
     var pending: URL { root.appendingPathComponent("pending", isDirectory: true) }
     var live: URL { root.appendingPathComponent("live", isDirectory: true) }
@@ -39,6 +40,12 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
         let fm = FileManager.default
         let marks = ["running", "panic.txt"]
         guard marks.contains(where: { fm.fileExists(atPath: live.appendingPathComponent($0).path) }) else { return }
+        // After a death, don't restore the last tab (Home falls back to the
+        // first): if that tab is what kills the app, this launch lives long
+        // enough to post the report, and the crumbs say which tab it was.
+        let tab = UserDefaults.standard.string(forKey: "active")
+        UserDefaults.standard.removeObject(forKey: "active")
+        lines.append("\(Crash.stamp()) safe start: last run died, tab \(tab ?? "none") not restored")
         let dir = pending.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         for name in marks + ["crumbs"] {
@@ -99,14 +106,19 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
     var tab = ""
     private var lines: [String] = []
     private var timer: Timer?
+    private var ticks = 0
 
-    /// Foreground: set the running marker, and crumb every 5 s.
+    /// Foreground: set the running marker, and crumb every second for the
+    /// first 30 s (the launch crash comes a few seconds in), then every 5 s.
     func active() {
         try? about().write(to: live.appendingPathComponent("running"), atomically: true, encoding: .utf8)
         crumb("foreground")
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            self?.crumb("tick")
+        ticks = 0
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.ticks += 1
+            if self.ticks <= 30 || self.ticks % 5 == 0 { self.crumb("tick") }
         }
     }
 
