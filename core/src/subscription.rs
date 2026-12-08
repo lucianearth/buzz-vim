@@ -23,6 +23,7 @@
 //! [`D_APPLIED`] (publisher-signed, `{"v":1,"map":"<id>","map_created_at":n}`).
 //! Until it names the map shown, the status line says the pick is pending:
 //! an agent session started then may still wait for it (aei patch 102).
+//! A map [`NOT_APPLIED_SECS`] old and still pending shows as not applied.
 //! One record holds the whole map because the relay narrows a
 //! 30078 query by `#d` in SQL only; per-channel records could not be listed.
 
@@ -56,6 +57,9 @@ fn unix_now() -> u64 {
 
 /// How far ahead of this clock a record may be dated (the reconciler's rule).
 pub const MAX_SKEW: u64 = 600;
+/// A pick still pending this long after its map was signed is shown as not
+/// applied: a reconcile pass takes a new map within seconds.
+pub const NOT_APPLIED_SECS: u64 = 300;
 pub const PUBLISHER: &str = "f708a2af2c0b6f64abb2dffbdc9b1f1e43a7d166a583bce5ce19f83afdd95e6a";
 
 /// Whose records count.
@@ -411,8 +415,14 @@ impl Subscriptions {
 
     /// The status-line text: `sub alice`, `sub kevin (default)`,
     /// `sub owner (default)`, with the channel's model when picked
-    /// (`sub alice · fable`), and `· pending` until the box applied it.
+    /// (`sub alice · fable`), and `· pending` until the box applied it, or
+    /// `· not applied` once the map is [`NOT_APPLIED_SECS`] old and still
+    /// pending (the box's reconciler is not taking it).
     pub fn status(&self, channel: &str) -> Option<String> {
+        self.status_at(channel, unix_now())
+    }
+
+    fn status_at(&self, channel: &str, now: u64) -> Option<String> {
         let s = self.for_channel(channel)?;
         let who = s
             .person
@@ -422,7 +432,13 @@ impl Subscriptions {
             .model_for(channel)
             .and_then(model_label)
             .map_or(String::new(), |m| format!(" · {}", m.to_lowercase()));
-        let pending = if self.pending() { " · pending" } else { "" };
+        let pending = match &self.map {
+            Some(m) if self.pending() && now.saturating_sub(m.at) >= NOT_APPLIED_SECS => {
+                " · not applied"
+            }
+            _ if self.pending() => " · pending",
+            _ => "",
+        };
         Some(if s.inherited {
             format!("sub {who} (default){model}{pending}")
         } else {
@@ -628,7 +644,7 @@ mod tests {
         assert_eq!(s.status(DEV).unwrap(), "sub alice");
         let second = rec(&op, D_MAP, json!({"channels": {DEV: "kevin"}}), 102);
         s.apply(&second);
-        assert_eq!(s.status(DEV).unwrap(), "sub kevin · pending");
+        assert_eq!(s.status_at(DEV, 110).unwrap(), "sub kevin · pending");
         assert!(
             !s.apply(&applied(&other, &second, 103)),
             "only the publisher counts"
@@ -638,8 +654,21 @@ mod tests {
             "not the operator either"
         );
         assert!(s.pending());
+        assert_eq!(
+            s.status_at(DEV, 102 + NOT_APPLIED_SECS - 1).unwrap(),
+            "sub kevin · pending"
+        );
+        assert_eq!(
+            s.status_at(DEV, 102 + NOT_APPLIED_SECS).unwrap(),
+            "sub kevin · not applied",
+            "an old map still not applied"
+        );
         assert!(s.apply(&applied(&publ, &second, 103)));
         assert_eq!(s.status(DEV).unwrap(), "sub kevin");
+        assert_eq!(
+            s.status_at(DEV, 102 + NOT_APPLIED_SECS).unwrap(),
+            "sub kevin"
+        );
     }
 
     #[test]
