@@ -135,12 +135,13 @@ struct Edges: Equatable {
     }
 }
 
-/// At the bottom when the list's box changed height (the keyboard, the
-/// compose box growing, the pager), stay at the bottom: `down` scrolls to
-/// the last row by its id, which draws it, rather than to a guessed offset.
-/// Only for a change of the box: a row measured as you scroll up changes
-/// the content and must not pull you back down. Not while a finger is on
-/// the list either (dragging the keyboard down shrinks the box under it).
+/// At the bottom, stay at the bottom: `down` scrolls to the last row by its
+/// id, which draws it, rather than to a guessed offset. When the list's box
+/// changed height (the keyboard, the compose box growing, the pager) and
+/// you were near the bottom; when the content changed height (the last row
+/// grew, rows measured) and you were right at it. Not while a finger or a
+/// fling moves the list: a row measured as you scroll up must not pull you
+/// back down, and dragging the keyboard down shrinks the box under you.
 struct StayDown: ViewModifier {
     let name: String
     let fling: Fling
@@ -149,13 +150,18 @@ struct StayDown: ViewModifier {
 
     private struct Box: Equatable {
         var bottom: Bool
+        /// Right at the bottom, not just near it.
+        var end: Bool
         var height: CGFloat
+        var content: CGFloat
         /// Scrolled past the content: nothing on screen to draw.
         var past: Bool
 
         init(_ g: ScrollGeometry) {
             bottom = Edges(g).bottom
+            end = g.visibleRect.maxY >= g.contentSize.height - 4
             height = g.containerSize.height - g.contentInsets.top - g.contentInsets.bottom
+            content = g.contentSize.height
             past = g.visibleRect.minY > g.contentSize.height || g.visibleRect.maxY < 0
         }
     }
@@ -165,8 +171,11 @@ struct StayDown: ViewModifier {
             if now.past != old.past {
                 scrollLog.info("\(name, privacy: .public): past the content \(now.past)")
             }
-            guard on, old.bottom, old.height != now.height, fling.view?.isTracking != true else { return }
-            scrollLog.debug("\(name, privacy: .public): box \(Double(old.height)) -> \(Double(now.height)), staying down")
+            let box = old.bottom && old.height != now.height
+            let grew = old.end && old.content != now.content
+            guard on, box || grew else { return }
+            if let v = fling.view, v.isTracking || v.isDecelerating { return }
+            scrollLog.debug("\(name, privacy: .public): box \(Double(old.height)) -> \(Double(now.height)), content \(Double(old.content)) -> \(Double(now.content)), staying down")
             down()
         }
     }
