@@ -2847,12 +2847,39 @@ const LINE_MIN: usize = 40;
 /// lines: many one-character blocks can't draw a tall row either.
 const BLOCK_MIN: usize = 2 * LINE_MIN;
 
-/// What `text` costs to draw: each line its characters, at least
-/// [`LINE_MIN`].
+/// Counts what text costs to draw, a character at a time: each line its
+/// characters and its break, at least [`LINE_MIN`]. A line ends where
+/// SwiftUI ends one: at '\r', U+0085, U+2028 and U+2029 too, not only
+/// '\n' (a '\r' progress bar is one Rust line and hundreds drawn).
+#[derive(Default)]
+struct Meter {
+    spent: usize,
+    line: usize,
+    prev: char,
+}
+
+impl Meter {
+    fn step(&mut self, ch: char) {
+        self.spent += 1;
+        let crlf = ch == '\n' && self.prev == '\r';
+        self.prev = ch;
+        if crlf {
+            return;
+        }
+        self.line += 1;
+        if matches!(ch, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}') {
+            // The line ends: charge it up to a full one.
+            self.spent += LINE_MIN.saturating_sub(self.line);
+            self.line = 0;
+        }
+    }
+}
+
+/// What `text` costs to draw ([`Meter`]), its last line charged as full.
 fn cost(text: &str) -> usize {
-    text.split('\n')
-        .map(|l| (l.chars().count() + 1).max(LINE_MIN))
-        .sum()
+    let mut m = Meter::default();
+    text.chars().for_each(|c| m.step(c));
+    m.spent + LINE_MIN.saturating_sub(m.line).max(1)
 }
 
 /// Cut `segs` down to the limits above; text and code past the budget go
@@ -2885,22 +2912,15 @@ fn clip(segs: &mut Vec<Segment>) -> bool {
     cut
 }
 
-/// What fits in `max` as [`cost`] counts it (each line at least
+/// What fits in `max` as [`Meter`] counts it (each line at least
 /// [`LINE_MIN`]), ending at a line or word break when one is near, then
 /// "…".
 fn clip_text(text: &str, max: usize) -> (String, bool) {
-    let mut spent = 0;
-    let mut line = 0;
+    let mut m = Meter::default();
     let mut end = None;
     for (i, ch) in text.char_indices() {
-        spent += 1;
-        line += 1;
-        if ch == '\n' {
-            // The line ends: charge it up to a full one.
-            spent += LINE_MIN.saturating_sub(line);
-            line = 0;
-        }
-        if spent > max {
+        m.step(ch);
+        if m.spent > max {
             end = Some(i);
             break;
         }
@@ -2926,7 +2946,7 @@ pub(crate) fn clip_code(body: &str, max: usize) -> (String, bool) {
     let mut n = 0;
     for line in body.lines().take(CODE_LINES) {
         let (l, c) = clip_text(line, CODE_COLS);
-        n += (l.chars().count() + 1).max(LINE_MIN);
+        n += cost(&l);
         if n > max {
             cut = true;
             break;
@@ -3143,6 +3163,38 @@ mod tests {
         assert!(clip(&mut mixed));
         let n = drawn_lines(&mixed);
         assert!(n <= most, "{n}");
+        // SwiftUI breaks lines at '\r' and U+2028 too: a progress bar of
+        // carriage returns is as tall as its returns, in text or code.
+        let breaks = |segs: &[Segment]| -> usize {
+            segs.iter()
+                .map(|s| match s {
+                    Segment::Text { text: t } | Segment::Code { body: t, .. } => t
+                        .chars()
+                        .filter(|c| matches!(c, '\n' | '\r' | '\u{2028}'))
+                        .count(),
+                    _ => 0,
+                })
+                .sum()
+        };
+        let mut bar = segments(&" 45%\r".repeat(2000));
+        assert!(clip(&mut bar));
+        assert!(
+            breaks(&bar) <= TEXT_CHARS / LINE_MIN + 2,
+            "{}",
+            breaks(&bar)
+        );
+        let mut sep = segments(&"x\u{2028}".repeat(2000));
+        assert!(clip(&mut sep));
+        assert!(
+            breaks(&sep) <= TEXT_CHARS / LINE_MIN + 2,
+            "{}",
+            breaks(&sep)
+        );
+        let mut code = segments(&format!("```\n{}\n```", " 45%\r".repeat(2000)));
+        assert!(clip(&mut code));
+        assert!(breaks(&code) <= most, "{}", breaks(&code));
+        // CRLF is one break, not two: a CRLF list costs what a LF one does.
+        assert_eq!(cost("a\r\nb\r\n"), cost("a\nb\n") + 2);
         // An ordinary list of short lines still shows whole.
         let list = (1..=40)
             .map(|i| format!("- item {i}"))
