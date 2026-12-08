@@ -15,6 +15,9 @@ const MAX_MESSAGE: usize = 300;
 /// A report file bigger than this is left out (a file dropped into the
 /// folder from the Files app), so reading a report can't use up memory.
 const MAX_FILE: u64 = 1024 * 1024;
+/// panic.txt stops growing here (a panic in a loop): the first panics are
+/// the ones that say what went wrong, and the report keeps them.
+const MAX_PANIC_FILE: u64 = 64 * 1024;
 
 /// Append each panic to `path`, then run the default hook as before.
 #[uniffi::export]
@@ -27,7 +30,7 @@ pub fn install_panic_hook(path: String) {
             .copied()
             .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("(no message)");
-        let message: String = message.chars().take(MAX_MESSAGE).collect();
+        let message: String = redact(message).chars().take(MAX_MESSAGE).collect();
         let place = info
             .location()
             .map(|l| format!("{}:{}", l.file(), l.line()))
@@ -40,15 +43,81 @@ pub fn install_panic_hook(path: String) {
             message.replace('\n', " "),
             place,
         );
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
+        let room = std::fs::metadata(&path).map_or(0, |m| m.len()) < MAX_PANIC_FILE;
+        if room
+            && let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
         {
             let _ = f.write_all(line.as_bytes());
         }
         previous(info);
     }));
+}
+
+/// Panic text without the text it quotes. A bad slice quotes the string it
+/// cut (`...`) and an unwrapped error's Debug quotes its strings ("..."):
+/// either can be a channel's or a person's name, and the report goes to a
+/// shared channel. Each quote becomes its length; the code a message names
+/// in backticks (`Option::unwrap()`, `None`) stays.
+fn redact(message: &str) -> String {
+    let code = |s: &str| s.contains("::") || matches!(s, "None" | "Some" | "Ok" | "Err");
+    let mut out = String::new();
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c != '`' && c != '"' {
+            continue;
+        }
+        let mut inner = String::new();
+        let mut closed = false;
+        while let Some(d) = chars.next() {
+            if d == c {
+                closed = true;
+                break;
+            }
+            inner.push(d);
+            // Debug escapes a quote inside a string as \".
+            if d == '\\'
+                && let Some(e) = chars.next()
+            {
+                inner.push(e);
+            }
+        }
+        match c == '`' && code(&inner) {
+            true => out.push_str(&inner),
+            false => out.push_str(&format!("{} chars", inner.chars().count())),
+        }
+        if closed {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A summary line as plain text: the markdown the app reads (emphasis,
+/// code, links, `<...>`) escaped, so a crumb or a panic can't style the
+/// message or open a code fence.
+fn plain(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for c in line.chars() {
+        if "\\`*_[]<>~|".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A crumb as an older build wrote it, with the tab's label (`#name`,
+/// `@name`): the label and the rest of the line go. Builds since log the
+/// tab's kind and a short id (Crash.swift `tag`).
+fn unnamed(crumb: &str) -> String {
+    match crumb.split_once(" tab=") {
+        Some((head, tab)) if tab.starts_with(['#', '@']) => format!("{head} tab=(name hidden)"),
+        _ => crumb.to_string(),
+    }
 }
 
 /// For the simulator check only (BUZZ_VIM_FORCE_PANIC): a real Rust panic
@@ -91,9 +160,10 @@ pub fn crash_report(dir: String) -> Option<CrashReport> {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let value = match name.ends_with(".json") {
-            true => serde_json::from_str(&text).unwrap_or(Value::String(text)),
-            false => Value::String(text),
+        let value = match name.as_str() {
+            n if n.ends_with(".json") => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+            "crumbs" => Value::String(text.lines().map(unnamed).collect::<Vec<_>>().join("\n")),
+            _ => Value::String(text),
         };
         files.insert(name, value);
     }
@@ -121,10 +191,11 @@ pub fn crash_report(dir: String) -> Option<CrashReport> {
     }
     let mut summary = String::from("buzz-vim iOS crash report\n");
     for l in &lines {
-        summary.push_str(&format!("- {l}\n"));
+        summary.push_str(&format!("- {}\n", plain(l)));
     }
     summary.push_str("Full JSON attached.");
-    // A DM tab's label is `@name`: posted as is, it would mention them.
+    // An `@name` (a DM tab's label, before builds logged a tab's kind),
+    // posted as is, would mention them.
     Some(CrashReport {
         summary: summary.replace('@', "\u{FF20}"),
         json: serde_json::to_string_pretty(&Value::Object(files)).unwrap_or_default(),
@@ -340,7 +411,7 @@ mod tests {
     #[test]
     fn foreground_death_with_panic_and_crumbs() {
         let crumbs: Vec<String> = (0..5)
-            .map(|i| format!("t{i} foot=120 avail=900 tab=#a tick"))
+            .map(|i| format!("t{i} foot=120 avail=900 tab=ch:19701e tick"))
             .collect();
         let dir = folder(&[
             (
@@ -357,9 +428,9 @@ mod tests {
             "buzz-vim iOS crash report\n\
              - died in the foreground: build 46, iOS 27.0, iPhone17,1, foreground since T\n\
              - panic: T thread main: boom at ffi/src/lib.rs:9\n\
-             - crumb: t2 foot=120 avail=900 tab=#a tick\n\
-             - crumb: t3 foot=120 avail=900 tab=#a tick\n\
-             - crumb: t4 foot=120 avail=900 tab=#a tick\n\
+             - crumb: t2 foot=120 avail=900 tab=ch:19701e tick\n\
+             - crumb: t3 foot=120 avail=900 tab=ch:19701e tick\n\
+             - crumb: t4 foot=120 avail=900 tab=ch:19701e tick\n\
              Full JSON attached."
         );
         let v: Value = serde_json::from_str(&r.json).unwrap();
@@ -367,24 +438,98 @@ mod tests {
         assert!(v["crumbs"].as_str().unwrap().contains("t0 "));
     }
 
+    /// An older build's crumbs name the tab (`@alice`, `#secret`): the
+    /// report, summary and JSON, names neither, and mentions nobody.
     #[test]
-    fn report_mentions_nobody_and_skips_huge_files() {
+    fn report_names_no_tab_and_skips_huge_files() {
         let big = "y".repeat(MAX_FILE as usize + 1);
         let dir = folder(&[
             ("running", "build 1, foreground since T"),
-            ("crumbs", "t0 foot=900 avail=10 tab=@alice tick"),
+            (
+                "crumbs",
+                "t0 foot=900 avail=10 tab=@alice tick\n\
+                 t1 foot=900 avail=10 tab=#secret plans › thread tab\n\
+                 t2 foot=900 avail=10 tab=dm:3fa85f tick\n\
+                 t3 safe start: last run died, tab dm:3fa85f and threads not restored",
+            ),
             ("movie.mov", &big),
         ]);
         let r = crash_report(dir.clone()).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+        for name in ["alice", "secret"] {
+            assert!(!r.summary.contains(name), "{}", r.summary);
+            assert!(!r.json.contains(name), "{}", r.json);
+        }
         assert!(!r.summary.contains('@'), "{}", r.summary);
         assert!(
-            r.summary.contains("tab=\u{FF20}alice tick"),
+            r.summary
+                .contains("- crumb: t1 foot=900 avail=10 tab=(name hidden)\n"),
+            "{}",
+            r.summary
+        );
+        assert!(
+            r.summary
+                .contains("- crumb: t2 foot=900 avail=10 tab=dm:3fa85f tick\n"),
             "{}",
             r.summary
         );
         let v: Value = serde_json::from_str(&r.json).unwrap();
+        assert_eq!(
+            v["crumbs"].as_str().unwrap().lines().next(),
+            Some("t0 foot=900 avail=10 tab=(name hidden)")
+        );
         assert_eq!(v["movie.mov"], format!("left out: {} bytes", MAX_FILE + 1));
+    }
+
+    /// What a crumb or a panic says can't style the post or open a fence.
+    #[test]
+    fn summary_escapes_markdown() {
+        let dir = folder(&[
+            ("running", "build 1, foreground since T"),
+            (
+                "panic.txt",
+                "T thread main: **x** [a](b) `c` <d> at e_f.rs:1\n",
+            ),
+            ("crumbs", "```\nt0 tab=ch:1 *tick*"),
+        ]);
+        let r = crash_report(dir.clone()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            r.summary.contains(
+                "- panic: T thread main: \\*\\*x\\*\\* \\[a\\](b) \\`c\\` \\<d\\> at e\\_f.rs:1\n"
+            ),
+            "{}",
+            r.summary
+        );
+        assert!(r.summary.contains("- crumb: \\`\\`\\`\n"), "{}", r.summary);
+        assert!(
+            r.summary.contains("- crumb: t0 tab=ch:1 \\*tick\\*\n"),
+            "{}",
+            r.summary
+        );
+        // Not a fence for the app's parser (ffi lib.rs `fences`).
+        assert!(!r.summary.lines().any(|l| l.trim_start().starts_with("```")));
+    }
+
+    #[test]
+    fn panic_text_keeps_code_and_hides_quotes() {
+        assert_eq!(
+            redact(
+                r#"called `Result::unwrap()` on an `Err` value: Failed("no #secret for \"bob\"")"#
+            ),
+            r#"called `Result::unwrap()` on an `Err` value: Failed("22 chars")"#
+        );
+        assert_eq!(
+            redact(
+                "byte index 2 is not a char boundary; it is inside 'é' (bytes 1..3) of `héllo alice`"
+            ),
+            "byte index 2 is not a char boundary; it is inside 'é' (bytes 1..3) of `11 chars`"
+        );
+        assert_eq!(redact("unclosed `alice"), "unclosed `5 chars");
+        assert_eq!(
+            redact("index out of bounds: the len is 3 but the index is 5"),
+            "index out of bounds: the len is 3 but the index is 5"
+        );
     }
 
     #[test]
@@ -447,8 +592,9 @@ mod tests {
         assert!(!r.summary.contains("background exits"), "{}", r.summary);
     }
 
+    /// One test, not two: the hook is process-wide.
     #[test]
-    fn panic_hook_appends_message_and_place() {
+    fn panic_hook_appends_message_and_place_up_to_a_cap() {
         let path = std::env::temp_dir().join(format!("bv-panic-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&path);
         install_panic_hook(path.to_string_lossy().into_owned());
@@ -456,14 +602,24 @@ mod tests {
         let r = std::panic::catch_unwind(|| panic!("boom {long}"));
         assert!(r.is_err());
         let _ = std::panic::catch_unwind(force_panic);
-        let _ = std::panic::take_hook();
+        let _ = std::panic::catch_unwind(|| panic!("no channel `#secret-plans`"));
         let text = std::fs::read_to_string(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2, "{text}");
+        assert_eq!(lines.len(), 3, "{text}");
         assert!(lines[0].contains(": boom xxx"), "{text}");
         assert!(lines[0].contains(" at ffi/src/crash.rs:"), "{text}");
         assert!(lines[0].len() < MAX_MESSAGE + 150, "{text}");
         assert!(lines[1].contains("forced panic"), "{text}");
+        assert!(lines[2].contains(": no channel `13 chars` at "), "{text}");
+        // A panic loop: the file stops near the cap, with the first ones.
+        for i in 0..400 {
+            let _ = std::panic::catch_unwind(|| panic!("loop {i} {long}"));
+        }
+        let _ = std::panic::take_hook();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(text.len() as u64 >= MAX_PANIC_FILE, "{}", text.len());
+        assert!(text.len() as u64 <= MAX_PANIC_FILE + 500, "{}", text.len());
+        assert!(text.starts_with(lines[0]), "{text}");
     }
 }
