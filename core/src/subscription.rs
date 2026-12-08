@@ -17,7 +17,14 @@
 //! key. Both readers apply the same rule: only operator signers count for
 //! the map, only the publisher for the people, newest wins (created_at,
 //! then the lower id), and an event whose signature does not verify is
-//! ignored. One record holds the whole map because the relay narrows a
+//! ignored.
+//!
+//! When every seat has been written from a map, the box publishes
+//! [`D_APPLIED`] (publisher-signed, `{"v":1,"map":"<id>","map_created_at":n}`).
+//! Until it names the map shown, the status line says the pick is pending:
+//! an agent session started then may still wait for it (aei patch 102).
+//! A map [`NOT_APPLIED_SECS`] old and still pending shows as not applied.
+//! One record holds the whole map because the relay narrows a
 //! 30078 query by `#d` in SQL only; per-channel records could not be listed.
 
 use std::collections::BTreeMap;
@@ -30,6 +37,7 @@ use crate::model::tag;
 pub const KIND: u16 = 30078;
 pub const D_MAP: &str = "buzz-subscription";
 pub const D_PEOPLE: &str = "buzz-subscription/people";
+pub const D_APPLIED: &str = "buzz-subscription/applied";
 /// The models a channel can pick: (record value, label, Claude model id).
 pub const MODELS: &[(&str, &str, &str)] = &[
     ("fable", "Fable", "claude-fable-5-2"),
@@ -49,6 +57,9 @@ fn unix_now() -> u64 {
 
 /// How far ahead of this clock a record may be dated (the reconciler's rule).
 pub const MAX_SKEW: u64 = 600;
+/// A pick still pending this long after its map was signed is shown as not
+/// applied: a reconcile pass takes a new map within seconds.
+pub const NOT_APPLIED_SECS: u64 = 300;
 pub const PUBLISHER: &str = "f708a2af2c0b6f64abb2dffbdc9b1f1e43a7d166a583bce5ce19f83afdd95e6a";
 
 /// Whose records count.
@@ -148,6 +159,8 @@ pub struct Subscriptions {
     /// Our records signed but not yet acked, oldest first.
     pending: Vec<Rec<Map>>,
     people: Option<Rec<Vec<Person>>>,
+    /// The map id the box last wrote into every seat.
+    applied: Option<Rec<String>>,
 }
 
 /// agentauth's user id rule: `^[a-z0-9][a-z0-9-]{0,30}$`.
@@ -273,13 +286,14 @@ impl Subscriptions {
     pub fn filters(&self) -> Vec<Value> {
         vec![
             json!({"kinds": [KIND], "authors": self.trust.operators, "#d": [D_MAP], "limit": 50}),
-            json!({"kinds": [KIND], "authors": self.trust.publishers, "#d": [D_PEOPLE], "limit": 5}),
+            json!({"kinds": [KIND], "authors": self.trust.publishers, "#d": [D_PEOPLE, D_APPLIED], "limit": 10}),
         ]
     }
 
     /// One of ours, before trust: kind 30078 with our `d`.
     pub fn is_record(ev: &Event) -> bool {
-        ev.kind.as_u16() == KIND && matches!(tag(ev, "d"), Some(D_MAP) | Some(D_PEOPLE))
+        ev.kind.as_u16() == KIND
+            && matches!(tag(ev, "d"), Some(D_MAP) | Some(D_PEOPLE) | Some(D_APPLIED))
     }
 
     pub fn is_operator(&self, pubkey: &str) -> bool {
@@ -332,6 +346,19 @@ impl Subscriptions {
                 self.map = Some(rec);
                 return true;
             }
+        } else if tag(ev, "d") == Some(D_APPLIED) {
+            if replaces(self.applied.as_ref().map(|r| (r.at, r.id.as_str()))) {
+                let named = object(ev)
+                    .get("map")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                self.applied = Some(Rec {
+                    at,
+                    id,
+                    value: named.unwrap_or_default(),
+                });
+                return true;
+            }
         } else if replaces(self.people.as_ref().map(|r| (r.at, r.id.as_str()))) {
             self.people = Some(Rec {
                 at,
@@ -376,10 +403,26 @@ impl Subscriptions {
         })
     }
 
+    /// True while the box has not yet written the map shown into the seats:
+    /// its applied record names another map. No applied record at all (a box
+    /// that does not publish one) is not pending.
+    pub fn pending(&self) -> bool {
+        match (&self.map, &self.applied) {
+            (Some(m), Some(a)) => a.value != m.id,
+            _ => false,
+        }
+    }
+
     /// The status-line text: `sub alice`, `sub kevin (default)`,
     /// `sub owner (default)`, with the channel's model when picked
-    /// (`sub alice · fable`).
+    /// (`sub alice · fable`), and `· pending` until the box applied it, or
+    /// `· not applied` once the map is [`NOT_APPLIED_SECS`] old and still
+    /// pending (the box's reconciler is not taking it).
     pub fn status(&self, channel: &str) -> Option<String> {
+        self.status_at(channel, unix_now())
+    }
+
+    fn status_at(&self, channel: &str, now: u64) -> Option<String> {
         let s = self.for_channel(channel)?;
         let who = s
             .person
@@ -389,10 +432,17 @@ impl Subscriptions {
             .model_for(channel)
             .and_then(model_label)
             .map_or(String::new(), |m| format!(" · {}", m.to_lowercase()));
+        let pending = match &self.map {
+            Some(m) if self.pending() && now.saturating_sub(m.at) >= NOT_APPLIED_SECS => {
+                " · not applied"
+            }
+            _ if self.pending() => " · pending",
+            _ => "",
+        };
         Some(if s.inherited {
-            format!("sub {who} (default){model}")
+            format!("sub {who} (default){model}{pending}")
         } else {
-            format!("sub {who}{model}")
+            format!("sub {who}{model}{pending}")
         })
     }
 
@@ -575,6 +625,50 @@ mod tests {
         assert_eq!(s.status(DEV).unwrap(), "sub Alice A");
         s.apply(&rec(&op, D_MAP, json!({"default": ""}), 101));
         assert_eq!(s.status(OPS).unwrap(), "sub owner (default)");
+    }
+
+    #[test]
+    fn a_pick_is_pending_until_the_boxs_applied_record_names_it() {
+        let (op, other, publ, mut s) = setup();
+        let first = rec(&op, D_MAP, json!({"channels": {DEV: "alice"}}), 100);
+        s.apply(&first);
+        assert_eq!(
+            s.status(DEV).unwrap(),
+            "sub alice",
+            "no applied record yet: not pending"
+        );
+        let applied = |k: &Keys, map: &Event, at| {
+            rec(k, D_APPLIED, json!({"v": 1, "map": map.id.to_hex()}), at)
+        };
+        assert!(s.apply(&applied(&publ, &first, 101)));
+        assert_eq!(s.status(DEV).unwrap(), "sub alice");
+        let second = rec(&op, D_MAP, json!({"channels": {DEV: "kevin"}}), 102);
+        s.apply(&second);
+        assert_eq!(s.status_at(DEV, 110).unwrap(), "sub kevin · pending");
+        assert!(
+            !s.apply(&applied(&other, &second, 103)),
+            "only the publisher counts"
+        );
+        assert!(
+            !s.apply(&applied(&op, &second, 103)),
+            "not the operator either"
+        );
+        assert!(s.pending());
+        assert_eq!(
+            s.status_at(DEV, 102 + NOT_APPLIED_SECS - 1).unwrap(),
+            "sub kevin · pending"
+        );
+        assert_eq!(
+            s.status_at(DEV, 102 + NOT_APPLIED_SECS).unwrap(),
+            "sub kevin · not applied",
+            "an old map still not applied"
+        );
+        assert!(s.apply(&applied(&publ, &second, 103)));
+        assert_eq!(s.status(DEV).unwrap(), "sub kevin");
+        assert_eq!(
+            s.status_at(DEV, 102 + NOT_APPLIED_SECS).unwrap(),
+            "sub kevin"
+        );
     }
 
     #[test]
