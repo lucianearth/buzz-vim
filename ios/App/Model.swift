@@ -58,31 +58,55 @@ final class Model {
             .replacingOccurrences(of: "ws://", with: "http://")
     }
 
+    /// Crash reports are going out before the client starts (`launch`).
+    private(set) var reporting = false
+
     init() {
         Crash.shared.start()
         // A logout's push stop that didn't get through.
         Push.shared.retryStop()
+        let env = ProcessInfo.processInfo.environment
         if let secret = Keychain.read() {
-            let relay = UserDefaults.standard.string(forKey: "relay") ?? Model.defaultRelay
-            do { try start(relay: relay, secret: secret) } catch { NSLog("buzz-vim: saved login failed: %@", "\(error)") }
-        } else if let secret = ProcessInfo.processInfo.environment["BUZZ_VIM_NSEC"], !secret.isEmpty {
+            launch(relay: UserDefaults.standard.string(forKey: "relay") ?? Model.defaultRelay,
+                   secret: secret, authTag: nil, what: "saved login")
+        } else if let secret = env["BUZZ_VIM_NSEC"], !secret.isEmpty {
             // Simulator runs log in from the environment (SIMCTL_CHILD_BUZZ_VIM_*),
             // on every launch: it isn't saved. An agent's key also needs its NIP-OA tag.
-            let env = ProcessInfo.processInfo.environment
-            do {
-                try start(relay: env["BUZZ_VIM_RELAY"] ?? Model.defaultRelay, secret: secret,
-                          authTag: env["BUZZ_VIM_AUTH_TAG"])
-            } catch {
-                NSLog("buzz-vim: BUZZ_VIM_NSEC login failed: %@", "\(error)")
-            }
+            launch(relay: env["BUZZ_VIM_RELAY"] ?? Model.defaultRelay, secret: secret,
+                   authTag: env["BUZZ_VIM_AUTH_TAG"], what: "BUZZ_VIM_NSEC login")
+        } else {
+            Crash.shared.notLoggedIn()
         }
-        if client == nil { Crash.shared.notLoggedIn() }
         #if DEBUG
         // Simulator check of crash reporting only: a Rust panic 5 s in.
         if ProcessInfo.processInfo.environment["BUZZ_VIM_FORCE_PANIC"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { forcePanic() }
         }
         #endif
+    }
+
+    /// Log in at launch. Pending crash reports go first, straight over
+    /// HTTP with no sync running, so the report of a startup that kills the
+    /// app still gets out; the client starts once they're sent, or after
+    /// 10 s whatever happened (they stay on disk for `Crash.post`).
+    private func launch(relay: String, secret: String, authTag: String?, what: String) {
+        let go = { [weak self] in
+            guard let self else { return }
+            self.reporting = false
+            do { try self.start(relay: relay, secret: secret, authTag: authTag) } catch {
+                NSLog("buzz-vim: %@ failed: %@", what, "\(error)")
+                Crash.shared.notLoggedIn()
+            }
+        }
+        guard Crash.shared.hasPending else { return go() }
+        reporting = true
+        // Whichever comes first: the reports sent, or 10 s.
+        let once = { [weak self] in if self?.reporting == true { go() } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: once)
+        Task { @MainActor in
+            await Crash.shared.postFirst(relay: relay, secret: secret, authTag: authTag)
+            once()
+        }
     }
 
     func login(relay: String, secret: String) {

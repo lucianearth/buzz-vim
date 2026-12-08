@@ -7,6 +7,7 @@
 
 use std::io::Write;
 
+use buzz_vim_core::relay::{BlobDescriptor, Relay};
 use serde_json::{Map, Value};
 
 /// Panic messages can quote the string being sliced; keep only the start.
@@ -130,6 +131,35 @@ pub fn crash_report(dir: String) -> Option<CrashReport> {
     })
 }
 
+/// Post a report to `channel` straight over HTTP: upload the JSON, then
+/// publish the message, and return its id once the relay has accepted it.
+/// No `Client`, no sync: the app calls this at launch before it starts the
+/// client, so a report gets out even when the startup is what kills it.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn post_crash_report(
+    relay_url: String,
+    secret: String,
+    auth_tag: Option<String>,
+    channel: String,
+    report: CrashReport,
+) -> Result<String, crate::BuzzError> {
+    let (keys, auth) = crate::login(&secret, auth_tag.as_deref())?;
+    let relay = Relay::new(&relay_url, keys, auth)?;
+    let uuid = uuid::Uuid::parse_str(&channel)
+        .map_err(|_| crate::BuzzError::Failed("bad channel id".into()))?;
+    let file: crate::Attachment = relay
+        .upload(report.json.into_bytes(), "application/json")
+        .await?
+        .into();
+    let content = crate::with_links(&report.summary, std::slice::from_ref(&file));
+    let media = [BlobDescriptor::from(&file).imeta_tag()];
+    let builder = buzz_sdk::build_message(uuid, &content, None, &[], false, &media, &[])
+        .map_err(|e| crate::BuzzError::Failed(e.to_string()))?;
+    let ev = relay.sign(builder)?;
+    relay.publish(&ev).await?;
+    Ok(ev.id.to_hex())
+}
+
 /// One line per MetricKit crash or hang diagnostic: its kind and the
 /// metadata that says why (exception type and signal, termination reason,
 /// hang duration). CPU, disk-write and launch diagnostics aren't deaths.
@@ -189,6 +219,114 @@ fn exits(payload: &Value) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A relay that takes an upload and an event: each request's first
+    /// line and body go to the channel.
+    async fn relay() -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<(String, String)>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let url = format!("{base}/media/abc.json");
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let mut buf = vec![];
+                let mut chunk = [0u8; 8192];
+                let (head, body) = loop {
+                    let n = c.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= len || n == 0 {
+                            break (head.to_string(), body.to_string());
+                        }
+                    }
+                };
+                let line = head.lines().next().unwrap_or("").to_string();
+                let answer = if line.starts_with("PUT") {
+                    json!({"url": url, "sha256": "ab", "size": body.len(), "type": "application/json"})
+                } else {
+                    json!({"event_id": "x", "accepted": true, "message": ""})
+                }
+                .to_string();
+                let _ = tx.send((line, body));
+                let r = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                let _ = c.write_all(r.as_bytes()).await;
+            }
+        });
+        (base, rx)
+    }
+
+    /// The launch path: a report goes out with no Client and no sync, as
+    /// the summary with its JSON attached as a file.
+    #[tokio::test]
+    async fn a_report_posts_without_a_client() {
+        let (base, mut rx) = relay().await;
+        let keys = nostr::Keys::generate();
+        let channel = "19701ec5-606d-46b9-a4e5-60605054c42a";
+        let report = CrashReport {
+            summary: "buzz-vim iOS crash report\n- died".into(),
+            json: r#"{"crumbs": "x"}"#.into(),
+        };
+        let id = post_crash_report(
+            base,
+            keys.secret_key().to_secret_hex(),
+            None,
+            channel.into(),
+            report,
+        )
+        .await
+        .unwrap();
+        let (up, body) = rx.recv().await.unwrap();
+        assert!(up.starts_with("PUT /upload"), "{up}");
+        assert_eq!(body, r#"{"crumbs": "x"}"#);
+        let (post, body) = rx.recv().await.unwrap();
+        assert!(post.starts_with("POST /events"), "{post}");
+        let ev: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(ev["id"], id.as_str());
+        let content = ev["content"].as_str().unwrap();
+        assert!(
+            content.starts_with("buzz-vim iOS crash report"),
+            "{content}"
+        );
+        assert!(content.contains("\n[file](http://127.0.0.1"), "{content}");
+        let tags = ev["tags"].as_array().unwrap();
+        assert!(tags.iter().any(|t| t[0] == "h" && t[1] == channel));
+        assert!(
+            tags.iter()
+                .any(|t| t[0] == "imeta" && t[2] == "m application/json")
+        );
+        // A bad key fails before anything is sent.
+        let bad = CrashReport {
+            summary: "s".into(),
+            json: "{}".into(),
+        };
+        assert!(
+            post_crash_report(
+                "http://127.0.0.1:1".into(),
+                "nope".into(),
+                None,
+                channel.into(),
+                bad
+            )
+            .await
+            .is_err()
+        );
+    }
 
     fn folder(files: &[(&str, &str)]) -> String {
         let dir = std::env::temp_dir().join(format!("bv-report-{}", uuid::Uuid::new_v4()));

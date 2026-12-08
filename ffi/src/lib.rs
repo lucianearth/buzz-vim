@@ -45,7 +45,7 @@ pub use control::{
     ControlOverview, ControlReaction, ControlRequest, ControlRow, ControlSeat, ControlSeries,
     ControlStatusDay, ControlTable, ControlTile, ControlUnit, DeltaTone, control_value_label,
 };
-pub use crash::{CrashReport, crash_report, force_panic, install_panic_hook};
+pub use crash::{CrashReport, crash_report, force_panic, install_panic_hook, post_crash_report};
 pub use pairing::{PairStep, Pairing};
 pub use push::{PushChallenge, PushDelegation, PushNote, PushRelay};
 pub use routing::{
@@ -231,6 +231,9 @@ pub struct Message {
     pub state: SendState,
     /// The agent's Claude model, short (`fable`), "" when untagged.
     pub model: String,
+    /// The whole text when `segments` were cut short ([`clip`]): the app
+    /// shows it on request in a view that draws only what is on screen.
+    pub full: Option<String>,
 }
 
 #[derive(uniffi::Record, Clone)]
@@ -611,6 +614,43 @@ fn now() -> u64 {
     nostr::Timestamp::now().as_secs()
 }
 
+/// The keys for `secret`, and the NIP-OA tag a managed agent's key also
+/// needs (simulator runs).
+fn login(secret: &str, auth_tag: Option<&str>) -> Result<(Keys, Option<Tag>), BuzzError> {
+    let keys = Keys::parse(secret.trim())
+        .map_err(|e| BuzzError::Failed(format!("that isn't a private key: {e}")))?;
+    let auth = match auth_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(json) => {
+            buzz_sdk::nip_oa::verify_auth_tag(json, &keys.public_key())
+                .map_err(|e| BuzzError::Failed(format!("bad auth tag: {e}")))?;
+            Some(
+                buzz_sdk::nip_oa::parse_auth_tag(json)
+                    .map_err(|e| BuzzError::Failed(format!("bad auth tag: {e}")))?,
+            )
+        }
+        None => None,
+    };
+    Ok((keys, auth))
+}
+
+/// `text` with a link line per attachment: an image or video embeds,
+/// anything else (a crash report's JSON) is a plain link, so Desktop draws
+/// a file card, not a broken image.
+fn with_links(text: &str, attachments: &[Attachment]) -> String {
+    let mut content = text.trim_end().to_string();
+    for a in attachments {
+        let link = if a.mime.starts_with("video/") {
+            "![video]"
+        } else if a.mime.starts_with("image/") {
+            "![image]"
+        } else {
+            "[file]"
+        };
+        content.push_str(&format!("\n{link}({})", a.url));
+    }
+    content.trim_start_matches('\n').to_string()
+}
+
 #[derive(uniffi::Object)]
 pub struct Client {
     engine: Arc<Mutex<Engine>>,
@@ -641,20 +681,7 @@ impl Client {
         auth_tag: Option<String>,
         listener: Box<dyn Listener>,
     ) -> Result<Arc<Self>, BuzzError> {
-        let keys = Keys::parse(secret.trim())
-            .map_err(|e| BuzzError::Failed(format!("that isn't a private key: {e}")))?;
-        // A managed agent's key also needs its NIP-OA tag (simulator runs).
-        let auth = match auth_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(json) => {
-                buzz_sdk::nip_oa::verify_auth_tag(json, &keys.public_key())
-                    .map_err(|e| BuzzError::Failed(format!("bad auth tag: {e}")))?;
-                Some(
-                    buzz_sdk::nip_oa::parse_auth_tag(json)
-                        .map_err(|e| BuzzError::Failed(format!("bad auth tag: {e}")))?,
-                )
-            }
-            None => None,
-        };
+        let (keys, auth) = login(&secret, auth_tag.as_deref())?;
         let _guard = RT.enter();
         let relay = Relay::new(&relay_url, keys.clone(), auth.clone())?;
         let (live_tx, live_rx) = mpsc::unbounded_channel::<Live>();
@@ -2406,20 +2433,7 @@ impl Engine {
         attachments: &[Attachment],
         to: &[String],
     ) -> Result<String, BuzzError> {
-        let mut content = text.trim_end().to_string();
-        for a in attachments {
-            // Anything else (a crash report's JSON) is a plain link, so
-            // Desktop draws a file card, not a broken image.
-            let link = if a.mime.starts_with("video/") {
-                "![video]"
-            } else if a.mime.starts_with("image/") {
-                "![image]"
-            } else {
-                "[file]"
-            };
-            content.push_str(&format!("\n{link}({})", a.url));
-        }
-        let content = content.trim_start_matches('\n').to_string();
+        let content = with_links(&text, attachments);
         if content.is_empty() {
             return Ok(String::new());
         }
@@ -2739,23 +2753,22 @@ impl Engine {
         } else {
             SendState::Sent
         };
+        let mut segments = segments(body.trim_end());
+        for seg in &mut segments {
+            if let Segment::PqMessage { id, unasked, .. } = seg
+                && let Some(names) = self.store.pq_unasked_names(ch, &m.author, id)
+            {
+                *unasked = names;
+            }
+        }
+        let full = clip(&mut segments).then(|| body.trim_end().to_string());
         Message {
             id: m.id.clone(),
             author: m.author.clone(),
             author_name: self.store.name_of(&m.author),
             is_agent: self.is_agent(&m.author),
             at: m.created_at,
-            segments: {
-                let mut s = segments(body.trim_end());
-                for seg in &mut s {
-                    if let Segment::PqMessage { id, unasked, .. } = seg
-                        && let Some(names) = self.store.pq_unasked_names(ch, &m.author, id)
-                    {
-                        *unasked = names;
-                    }
-                }
-                s
-            },
+            segments,
             mention_names: m
                 .mentions
                 .iter()
@@ -2790,8 +2803,94 @@ impl Engine {
                 .as_deref()
                 .filter(|_| self.is_agent(&m.author))
                 .map_or_else(String::new, |id| model::short_model(id).to_string()),
+            full,
         }
     }
+}
+
+/// What one message may draw in a list. SwiftUI draws each text and code
+/// block whole, off screen too (the lists aren't lazy), at about 4 KB per
+/// character on a 3x phone, and a code block scrolls sideways at its
+/// longest line: #control's `control-details` fences (300 lines of 1400
+/// columns) made one tab ask for gigabytes, and jetsam killed the app
+/// seconds after launch (build 48, 2026-12-08).
+const CODE_LINES: usize = 30;
+const CODE_COLS: usize = 120;
+const TEXT_CHARS: usize = 3000;
+/// Characters across all of a message's text and code segments.
+const MESSAGE_CHARS: usize = 6000;
+
+/// Cut `segs` down to the limits above; text and code past the budget go
+/// (pq cards stay). True when anything was cut.
+fn clip(segs: &mut Vec<Segment>) -> bool {
+    let mut left = MESSAGE_CHARS;
+    let mut cut = false;
+    segs.retain_mut(|seg| {
+        let (shown, c) = match seg {
+            Segment::Text { text } if left > 0 => {
+                let (t, c) = clip_text(text, TEXT_CHARS.min(left));
+                *text = t;
+                (text.chars().count(), c)
+            }
+            Segment::Code { body, .. } if left > 0 => {
+                let (b, c) = clip_code(body, left);
+                *body = b;
+                (body.chars().count(), c)
+            }
+            Segment::Text { .. } | Segment::Code { .. } => {
+                cut = true;
+                return false;
+            }
+            _ => return true,
+        };
+        left = left.saturating_sub(shown);
+        cut |= c;
+        true
+    });
+    cut
+}
+
+/// The first `max` characters, ending at a line or word break when one is
+/// near, then "…".
+fn clip_text(text: &str, max: usize) -> (String, bool) {
+    let Some((end, _)) = text.char_indices().nth(max) else {
+        return (text.to_string(), false);
+    };
+    let head = &text[..end];
+    let at = head
+        .rfind('\n')
+        .filter(|&i| i >= end * 4 / 5)
+        .or_else(|| head.rfind(' ').filter(|&i| i >= end * 4 / 5))
+        .unwrap_or(end);
+    (format!("{}…", head[..at].trim_end()), true)
+}
+
+/// At most [`CODE_LINES`] lines of [`CODE_COLS`] columns, and `max`
+/// characters in all.
+fn clip_code(body: &str, max: usize) -> (String, bool) {
+    let total = body.lines().count();
+    let mut cut = false;
+    let mut out: Vec<String> = vec![];
+    let mut n = 0;
+    for line in body.lines().take(CODE_LINES) {
+        let (l, c) = clip_text(line, CODE_COLS);
+        n += l.chars().count() + 1;
+        if n > max {
+            cut = true;
+            break;
+        }
+        cut |= c;
+        out.push(l);
+    }
+    if out.len() < total {
+        cut = true;
+        out.push(format!("… {} more lines", total - out.len()));
+    }
+    // Uncut, the block stays byte for byte (CRLF, a last blank line).
+    if !cut {
+        return (body.to_string(), false);
+    }
+    (out.join("\n"), cut)
 }
 
 fn system_text(raw: &str) -> String {
@@ -2894,6 +2993,69 @@ mod tests {
         // Without pq blocks nothing is dropped, an empty fence included.
         let empty = segments("```\n```");
         assert!(matches!(&empty[..], [Segment::Code { body, .. }] if body.is_empty()));
+    }
+
+    /// What a message row draws is bounded, whatever was posted: a
+    /// #control note's `control-details` fence (300 lines of ~1400 columns,
+    /// as on 2026-12-08) drew a 1400-column-wide block per note and the
+    /// tab took gigabytes. The whole text rides along for the full view.
+    #[test]
+    fn a_huge_message_draws_a_bounded_preview() {
+        let mut e = engine();
+        let row = format!("{{\"k\": \"{}\"}},", "x".repeat(1400));
+        let details = vec![row; 300].join("\n");
+        let text = format!(
+            "{}\n```json control-details\n{details}\n```\nafter\n```\n{}\n```",
+            "word ".repeat(2000),
+            pq::pq_request("db password".into()).block,
+        );
+        let ch = e.store.channel_mut("c");
+        ch.messages.insert(
+            "m".into(),
+            model::Message {
+                id: "m".into(),
+                content: text.clone(),
+                ..Default::default()
+            },
+        );
+        let ch = &e.store.channels["c"];
+        let m = e.view(ch, &ch.messages["m"]);
+        let mut chars = 0;
+        for seg in &m.segments {
+            match seg {
+                Segment::Text { text } => {
+                    assert!(text.chars().count() <= TEXT_CHARS + 1);
+                    chars += text.chars().count();
+                }
+                Segment::Code { body, .. } => {
+                    assert!(
+                        body.lines().count() <= CODE_LINES + 1,
+                        "{}",
+                        body.lines().count()
+                    );
+                    assert!(body.lines().all(|l| l.chars().count() <= CODE_COLS + 1));
+                    chars += body.chars().count();
+                }
+                _ => {}
+            }
+        }
+        assert!(chars <= MESSAGE_CHARS + 100, "{chars}");
+        // The pq card past the budget still shows; the full text is kept.
+        assert!(
+            m.segments
+                .iter()
+                .any(|s| matches!(s, Segment::PqRequest { .. }))
+        );
+        assert_eq!(m.full.as_deref(), Some(text.trim_end()));
+        // A long code line alone is cut too; a short message is untouched.
+        let mut long = segments(&format!("```\n{}\n```", "y".repeat(5000)));
+        assert!(clip(&mut long));
+        assert!(
+            matches!(&long[..], [Segment::Code { body, .. }] if body.chars().count() == CODE_COLS + 1)
+        );
+        let mut short = segments("hi\n```\nlet a = 1;\n```");
+        assert!(!clip(&mut short));
+        assert!(matches!(&short[1], Segment::Code { body, .. } if body == "let a = 1;"));
     }
 
     #[test]

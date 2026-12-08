@@ -262,6 +262,7 @@ struct MessageRow: View, Equatable {
     @Environment(\.theme) private var theme
     @Environment(Model.self) private var model
     @State private var viewer: Viewer?
+    @State private var showFull = false
 
     var body: some View {
         let m = message
@@ -313,6 +314,14 @@ struct MessageRow: View, Equatable {
                                root: root ?? m.id)
                     }
                 }
+                // Rust cut a long message short (ffi `clip`): drawn whole,
+                // one tab of them took gigabytes.
+                if m.full != nil {
+                    Text("shortened · show all")
+                        .font(.small)
+                        .foregroundStyle(theme.accent)
+                        .onTapGesture { showFull = true }
+                }
                 let images = m.media.filter { $0.mime.hasPrefix("image/") || $0.mime.isEmpty }
                 ForEach(Array(images.enumerated()), id: \.offset) { i, x in
                     RelayImage(client: client, url: x.url, width: x.width, height: x.height)
@@ -356,6 +365,12 @@ struct MessageRow: View, Equatable {
             .opacity(m.state == .sending ? 0.55 : 1)
             .fullScreenCover(item: $viewer) { v in
                 ImagePager(client: client, viewer: v)
+            }
+            .sheet(isPresented: $showFull) {
+                FullText(text: m.full ?? "")
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .modifier(Themed())
             }
         }
     }
@@ -435,6 +450,28 @@ func ago(_ at: UInt64) -> String {
     case ..<3600: return "\(s / 60)m ago"
     case ..<86_400: return "\(s / 3600)h ago"
     default: return "\(s / 86_400)d ago"
+    }
+}
+
+/// A whole long message, as plain text. A UITextView lays out and draws
+/// only what is on screen, where a SwiftUI Text draws all of it at once.
+struct FullText: UIViewRepresentable {
+    let text: String
+    @Environment(\.theme) private var theme
+
+    func makeUIView(context: Context) -> UITextView {
+        let v = UITextView()
+        v.isEditable = false
+        v.isSelectable = true
+        v.textContainerInset = UIEdgeInsets(top: 24, left: 18, bottom: 24, right: 18)
+        return v
+    }
+
+    func updateUIView(_ v: UITextView, context: Context) {
+        if v.text != text { v.text = text }
+        v.font = UIFont(name: "FiraMono-Regular", size: 14) ?? .monospacedSystemFont(ofSize: 14, weight: .regular)
+        v.textColor = UIColor(theme.text)
+        v.backgroundColor = UIColor(theme.canvas)
     }
 }
 

@@ -41,6 +41,12 @@ struct Root: View {
             if let client = model.client {
                 Home(client: client)
                     .environment(\.openURL, OpenURLAction { model.open($0, client: client) })
+            } else if model.reporting {
+                // Crash reports first (Model.launch); the sync starts after.
+                Text("sending a crash report…")
+                    .font(.small)
+                    .foregroundStyle(theme.muted)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 LoginView()
             }

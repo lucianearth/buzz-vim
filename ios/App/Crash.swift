@@ -43,9 +43,11 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
         // After a death, don't restore the last tab (Home falls back to the
         // first): if that tab is what kills the app, this launch lives long
         // enough to post the report, and the crumbs say which tab it was.
+        // Nor the threads open in tabs: a tab draws its thread over it.
         let tab = UserDefaults.standard.string(forKey: "active")
         UserDefaults.standard.removeObject(forKey: "active")
-        lines.append("\(Crash.stamp()) safe start: last run died, tab \(tab ?? "none") not restored")
+        UserDefaults.standard.removeObject(forKey: "threads")
+        lines.append("\(Crash.stamp()) safe start: last run died, tab \(tab ?? "none") and threads not restored")
         let dir = pending.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         for name in marks + ["crumbs"] {
@@ -79,6 +81,47 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
 
     private var pendingNames: [String] {
         ((try? FileManager.default.contentsOfDirectory(atPath: pending.path)) ?? []).sorted()
+    }
+
+    /// Folders `postFirst` has in hand: `post` leaves them alone.
+    private var early: Set<String> = []
+
+    var hasPending: Bool { !pendingNames.isEmpty }
+
+    /// At launch, before the client starts (Model.launch): post the newest
+    /// 3 reports straight over HTTP, one at a time, and remove each folder
+    /// once the relay accepts its message. What fails stays for `post`.
+    @MainActor
+    func postFirst(relay: String, secret: String, authTag: String?) async {
+        let made = { (u: URL) -> Date in
+            (try? u.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+        }
+        let dirs = ((try? FileManager.default.contentsOfDirectory(at: pending, includingPropertiesForKeys: [.creationDateKey])) ?? [])
+            .sorted { made($0) > made($1) }
+            .filter { !busy.contains($0.lastPathComponent) }
+            .prefix(3)
+        // All of them now: a timeout may start the client (and `post`)
+        // while the first is still uploading.
+        early.formUnion(dirs.map(\.lastPathComponent))
+        for dir in dirs {
+            let name = dir.lastPathComponent
+            guard let report = crashReport(dir: dir.path) else {
+                Crash.log("report \(name) has nothing worth posting; removed")
+                try? FileManager.default.removeItem(at: dir)
+                early.remove(name)
+                continue
+            }
+            Crash.log("posting report \(name) before the sync starts")
+            do {
+                let id = try await postCrashReport(relayUrl: relay, secret: secret, authTag: authTag,
+                                                   channel: Crash.channel, report: report)
+                Crash.log("report \(name) posted as \(id)")
+                try? FileManager.default.removeItem(at: dir)
+            } catch {
+                Crash.log("report \(name) not sent at launch: \(error); kept on disk")
+            }
+            early.remove(name)
+        }
     }
 
     /// From Model.init when nothing logged in: the reports wait on disk.
@@ -137,12 +180,13 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
         }
         let all = ((try? fm.contentsOfDirectory(at: pending, includingPropertiesForKeys: [.creationDateKey])) ?? [])
             .sorted { made($0) > made($1) }
-        for old in all.dropFirst(10) where !busy.contains(old.lastPathComponent) {
+        for old in all.dropFirst(10) where !busy.contains(old.lastPathComponent) && !early.contains(old.lastPathComponent) {
             Crash.log("report \(old.lastPathComponent) dropped: more than 10 pending")
             try? fm.removeItem(at: old)
         }
         let next = all.prefix(10)
-            .filter { !busy.contains($0.lastPathComponent) && tries[$0.lastPathComponent, default: 0] < 3 }
+            .filter { !busy.contains($0.lastPathComponent) && !early.contains($0.lastPathComponent)
+                && tries[$0.lastPathComponent, default: 0] < 3 }
             .prefix(3 - min(3, busy.count))
         for dir in next {
             let name = dir.lastPathComponent

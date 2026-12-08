@@ -356,6 +356,13 @@ struct Home: View {
         if let w = wanted, w != selected, here(w) {
             selected = w
         } else if let s = selected, here(s) {
+            // A restored tab never changes `selected`: name it in the crumbs
+            // here (build 48's crumbs said tab= for a tab that was open).
+            let label = (tabs.first { $0.id == s }?.label ?? s) + (threads[s] == nil ? "" : " › thread")
+            if Crash.shared.tab != label {
+                Crash.shared.tab = label
+                Crash.shared.crumb("tab restored")
+            }
             client.openChannel(channel: channelPage(s))
         } else if let first = tabs.first?.id, first != selected {
             fallback = true
