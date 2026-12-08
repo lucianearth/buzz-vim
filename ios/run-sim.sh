@@ -2,7 +2,12 @@
 # Build the app for the simulator and launch it. Needs build-rust.sh first
 # (SIM_ONLY=1 is enough) and xcodegen. DEVICE picks the simulator by name
 # (newest iOS when the name repeats); BUZZ_VIM_NSEC (+ BUZZ_VIM_AUTH_TAG for an
-# agent key) logs in on launch.
+# agent key) logs in on launch, every launch: the login isn't saved, so a
+# bare `simctl launch` comes up logged out and posts nothing.
+# BUZZ_VIM_FORCE_PANIC=1 panics in Rust 5 s after launch, to check crash
+# reporting. RELAUNCH=1 skips the build and install and launches again with
+# the same env, attached to the console (the "buzz-vim crash:" lines) until
+# the app exits or ^C.
 set -euo pipefail
 cd "$(dirname "$0")"
 xcodegen generate --quiet
@@ -17,6 +22,15 @@ def ver(rt):
 print(max(found, key=lambda f: ver(f[0]))[1] if found else "")
 ' "$device")
 [ -n "$udid" ] || { echo "no simulator named $device"; exit 1; }
+[ -n "${BUZZ_VIM_NSEC:-}" ] || echo "warning: BUZZ_VIM_NSEC unset: the app starts logged out and posts no crash report"
+launch() {
+  SIMCTL_CHILD_BUZZ_VIM_NSEC="${BUZZ_VIM_NSEC:-}" SIMCTL_CHILD_BUZZ_VIM_AUTH_TAG="${BUZZ_VIM_AUTH_TAG:-}" \
+    SIMCTL_CHILD_BUZZ_VIM_FORCE_PANIC="${BUZZ_VIM_FORCE_PANIC:-}" xcrun simctl launch "$@" "$udid" com.lucianhymer.buzzvim
+}
+if [ "${RELAUNCH:-}" = 1 ]; then
+  launch --terminate-running-process --console-pty
+  exit
+fi
 # Signed to run locally, so the entitlements are embedded: an unsigned
 # build gets -34018 from every Keychain write on the iOS 27 simulator.
 xcodebuild -project BuzzVim.xcodeproj -scheme BuzzVim -configuration Debug \
@@ -27,4 +41,4 @@ xcodebuild -project BuzzVim.xcodeproj -scheme BuzzVim -configuration Debug \
 app=build/Build/Products/Debug-iphonesimulator/BuzzVim.app
 xcrun simctl boot "$udid" 2>/dev/null || true
 xcrun simctl install "$udid" "$app"
-SIMCTL_CHILD_BUZZ_VIM_NSEC="${BUZZ_VIM_NSEC:-}" SIMCTL_CHILD_BUZZ_VIM_AUTH_TAG="${BUZZ_VIM_AUTH_TAG:-}" xcrun simctl launch "$udid" com.lucianhymer.buzzvim
+launch

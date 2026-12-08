@@ -16,10 +16,12 @@ struct BuzzVimApp: App {
         .onChange(of: phase) { _, now in
             switch now {
             case .background:
+                Crash.shared.background()
                 model.client?.setVisible(visible: false)
                 model.client?.flush()
                 model.saveContext()
             case .active:
+                Crash.shared.active()
                 Push.shared.retryStop()
                 model.client?.setVisible(visible: true)
                 model.client?.resume()
@@ -39,6 +41,12 @@ struct Root: View {
             if let client = model.client {
                 Home(client: client)
                     .environment(\.openURL, OpenURLAction { model.open($0, client: client) })
+            } else if model.reporting {
+                // Crash reports first (Model.launch); the sync starts after.
+                Text("sending a crash report…")
+                    .font(.small)
+                    .foregroundStyle(theme.muted)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 LoginView()
             }

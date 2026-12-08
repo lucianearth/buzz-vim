@@ -745,6 +745,8 @@ private struct NotePage: View {
     let back: () -> Void
     @Environment(Model.self) private var model
     @Environment(\.theme) private var theme
+    /// The whole details JSON, while its sheet is up.
+    @State private var full: String?
 
     var body: some View {
         let _ = model.version
@@ -764,6 +766,12 @@ private struct NotePage: View {
                         .padding(.top, 40)
                 }
             }
+        }
+        .sheet(isPresented: Binding(get: { full != nil }, set: { if !$0 { full = nil } })) {
+            FullText(text: full ?? "")
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .modifier(Themed())
         }
     }
 
@@ -816,6 +824,15 @@ private struct NotePage: View {
                     .font(.small)
                     .foregroundStyle(theme.muted)
                 CodeBlock(lang: "json", code: json)
+                // Cut like a message's code block: drawn whole, a
+                // control-details fence took gigabytes.
+                if let all = n.detailsFull {
+                    Text("shortened · show all")
+                        .font(.small)
+                        .foregroundStyle(theme.accent)
+                        .accessibilityAddTraits(.isButton)
+                        .onTapGesture { full = all }
+                }
             }
             if let e = n.detailsError {
                 Text("details unreadable: \(e)")

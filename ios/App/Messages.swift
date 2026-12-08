@@ -1,97 +1,197 @@
+import OSLog
 import SwiftUI
 import UIKit
 
 struct ChannelView: View {
     let client: Client
     let channel: String
+    /// A thread is open over it (the page keeps it underneath): no heal,
+    /// so going back finds it where it was.
+    var covered = false
     let openThread: (String) -> Void
     @Environment(Model.self) private var model
     @Environment(\.theme) private var theme
     @State private var edges = Edges()
     @State private var fling = Fling()
+    @State private var full: FullOf?
+    @State private var viewer: Viewer?
+    /// The row at the bottom of the screen, kept there as rows are measured.
+    @State private var position = ScrollPosition(idType: String.self)
+    /// Put on its last row once: a pager page comes back into range with
+    /// its place kept, and onAppear runs again.
+    @State private var opened = false
 
     var body: some View {
         let _ = model.version
         let tl = client.timeline(channel: channel)
-        ScrollViewReader { proxy in
-            ScrollView {
-                // Not lazy: a LazyVStack guesses the height of rows it hasn't
-                // drawn, and bottom-anchored that guess showed as a screen of
-                // empty space under the last message until the rows measured.
-                VStack(alignment: .leading, spacing: 22) {
-                    Color.clear.frame(height: 0).id("top")
-                    if tl.hasMore {
-                        ProgressView()
-                            .frame(maxWidth: .infinity)
-                            .onScrollVisibilityChange { seen in
-                                if seen { client.loadOlder(channel: channel) }
-                            }
-                    }
-                    if !tl.loaded {
-                        Text("loading…")
-                            .font(.small)
-                            .foregroundStyle(theme.muted)
-                    }
-                    ForEach(tl.messages, id: \.id) { m in
-                        MessageRow(client: client, channel: channel, message: m, showReplies: true,
-                                   latest: m.id == tl.latest)
-                            .equatable()
-                            .contentShape(Rectangle())
-                            .onTapGesture(count: 2) { client.thumbsUp(target: m.id) }
-                            .onTapGesture { if !m.system { openThread(m.id) } }
-                            .id(m.id)
-                    }
-                    if !tl.working.isEmpty {
-                        Working(names: tl.working)
-                    }
-                    Color.clear.frame(height: 1).id("end")
+        ScrollView {
+            // Lazy: a plain VStack drew every row, off screen too, and
+            // #control took 2.9 GB in the simulator (build 48 died at
+            // launch). A LazyVStack guesses the height of rows it hasn't
+            // drawn, so its content height and every offset past the
+            // drawn rows are guesses too. So nothing here scrolls to an
+            // edge or an offset: every jump names a row (see RowJump), and
+            // StayDown puts the list back on a row if it ever shows none.
+            LazyVStack(alignment: .leading, spacing: 22) {
+                if tl.hasMore {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                        .onScrollVisibilityChange { seen in
+                            if seen { client.loadOlder(channel: channel) }
+                        }
+                        .id(RowJump.more)
                 }
-                .padding(.horizontal, 22)
-                .padding(.top, 6)
-                .background(FlingStop(fling: fling))
-            }
-            .defaultScrollAnchor(.bottom)
-            .defaultScrollAnchor(.bottom, for: .sizeChanges)
-            .scrollDismissesKeyboard(.interactively)
-            .onScrollGeometryChange(for: Edges.self, of: Edges.init) { _, now in edges = now }
-            .onChange(of: tl.messages.last?.id) { _, _ in
-                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) }
-            }
-            // Older messages came in above while you were up there: keep
-            // the row that was on top, instead of landing on the oldest one
-            // loaded. At the bottom (a page loading as the channel opens)
-            // the bottom anchor keeps you where you were.
-            .onChange(of: tl.messages.first?.id) { old, _ in
-                guard !edges.bottom, let old, tl.messages.contains(where: { $0.id == old }) else { return }
-                var t = Transaction()
-                t.disablesAnimations = true
-                withTransaction(t) { proxy.scrollTo(old, anchor: .top) }
-            }
-            // The bell key landed here: that message at the top.
-            .onChange(of: model.scrollTarget?.id) { _, _ in scrollToTarget(proxy) }
-            .onAppear { scrollToTarget(proxy) }
-            .overlay(alignment: .bottomTrailing) {
-                EdgeButtons(edges: edges) { top in
-                    fling.stop()
-                    withAnimation(.easeOut(duration: 0.25)) {
-                        proxy.scrollTo(top ? "top" : "end", anchor: top ? .top : .bottom)
-                    }
+                if !tl.loaded {
+                    Text("loading…")
+                        .font(.small)
+                        .foregroundStyle(theme.muted)
+                }
+                ForEach(tl.messages, id: \.id) { m in
+                    MessageRow(client: client, channel: channel, message: m, showReplies: true,
+                               latest: m.id == tl.latest,
+                               showFull: { full = FullOf(id: $0) }, showImages: { viewer = $0 })
+                        .equatable()
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) { client.thumbsUp(target: m.id) }
+                        .onTapGesture { if !m.system { openThread(m.id) } }
+                        .id(m.id)
+                }
+                if !tl.working.isEmpty {
+                    Working(names: tl.working)
+                        .id(RowJump.working)
                 }
             }
-            .overlay(alignment: .bottomLeading) { BellButton() }
-            .overlay(alignment: .bottom) { JumpChip() }
-            .safeAreaInset(edge: .bottom) {
-                ComposeBar(client: client, channel: channel, root: nil, hint: "write…")
+            .scrollTargetLayout()
+            .padding(.horizontal, 22)
+            .padding(.top, 6)
+            .background(FlingStop(fling: fling))
+        }
+        // Opens at the bottom; a short channel sits at the bottom. The
+        // first offset is a guess, so onAppear names the last row too.
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .defaultScrollAnchor(.bottom, for: .alignment)
+        // Not .bottom for size changes (the plain defaultScrollAnchor
+        // sets that too): it pins the offset to the bottom of a content
+        // height that is a guess until every row is measured. On
+        // #control, with its tall rows, the guess is off by screens. The
+        // row at the bottom of the screen holds the place instead, and
+        // the box changing height is handled by StayDown.
+        .scrollPosition($position, anchor: .bottom)
+        .scrollDismissesKeyboard(.interactively)
+        .onScrollGeometryChange(for: Edges.self, of: Edges.init) { _, now in edges = now }
+        .modifier(StayDown(name: channel, fling: fling, rows: !tl.messages.isEmpty, watch: !covered) {
+            jump(RowJump.last(tl), .bottom, again: false)
+        } heal: { to in
+            switch to {
+            case .kept: jump(position.viewID(type: String.self) ?? RowJump.last(tl), .bottom)
+            case .first: jump(RowJump.first(tl), .top)
+            case .last: jump(RowJump.last(tl), .bottom)
+            }
+        })
+        .onAppear {
+            guard !opened else { return }
+            opened = true
+            jump(RowJump.last(tl), .bottom, again: false)
+        }
+        .onChange(of: tl.messages.last?.id) { old, _ in
+            // At the bottom, the new row slides in: a short way, over
+            // drawn rows. From further up, or the first rows loading, a jump.
+            if old != nil, edges.bottom, let id = RowJump.last(tl) {
+                fling.jumps += 1
+                withAnimation(.easeOut(duration: 0.2)) { position.scrollTo(id: id, anchor: .bottom) }
+            } else {
+                jump(RowJump.last(tl), .bottom)
+            }
+        }
+        // Older messages came in above while you were up there: keep
+        // the row that was on top, instead of landing on the oldest one
+        // loaded. At the bottom (a page loading as the channel opens)
+        // the bottom anchor keeps you where you were.
+        .onChange(of: tl.messages.first?.id) { old, _ in
+            guard !edges.bottom, let old, tl.messages.contains(where: { $0.id == old }) else { return }
+            // Not back to the spinner by a re-scroll of ↑ still pending.
+            jump(old, .top, again: false)
+        }
+        // The bell key landed here: that message at the top.
+        .onChange(of: model.scrollTarget?.id) { _, _ in scrollToTarget() }
+        .onAppear { scrollToTarget() }
+        .overlay(alignment: .bottomTrailing) {
+            EdgeButtons(edges: edges) { top in
+                jump(top ? RowJump.first(tl) : RowJump.last(tl), top ? .top : .bottom)
+            }
+        }
+        .overlay(alignment: .bottomLeading) { BellButton() }
+        .overlay(alignment: .bottom) { JumpChip() }
+        .safeAreaInset(edge: .bottom) {
+            ComposeBar(client: client, channel: channel, root: nil, hint: "write…")
+        }
+        .modifier(Covers(client: client, channel: channel, full: $full, viewer: $viewer))
+    }
+
+    private func jump(_ id: String?, _ anchor: UnitPoint, again: Bool = true) {
+        guard let id else { return }
+        RowJump.to(id, anchor: anchor, position: $position, fling: fling, again: again)
+    }
+
+    private func scrollToTarget() {
+        guard let t = model.scrollTarget, t.channel == channel else { return }
+        model.scrollTarget = nil
+        // After a tab swipe settles, and again: the first jump lands on
+        // guessed heights. By id, without an animation: an animated jump
+        // over rows not drawn yet ends on a guessed offset.
+        // Each one cancels re-scrolls still pending from an earlier jump
+        // (to the last row, as the channel's first rows load).
+        for delay in [0.3, 0.6, 0.9] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                if fling.busy { return }
+                jump(t.id, .top, again: false)
             }
         }
     }
+}
 
-    private func scrollToTarget(_ proxy: ScrollViewProxy) {
-        guard let t = model.scrollTarget, t.channel == channel else { return }
-        model.scrollTarget = nil
-        // After a tab swipe settles.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(t.id, anchor: .top) }
+/// Scrolling a lazy list by a row's id. Never by an edge or an offset: the
+/// bottom edge of a LazyVStack is where its guessed content height ends,
+/// and an offset there can sit past the rows it has drawn, a blank screen.
+enum RowJump {
+    static let more = "more"
+    static let working = "working"
+
+    /// The top row: the "loading older" spinner while there is more, so
+    /// ↑ still loads the page above.
+    static func first(_ tl: Timeline) -> String? {
+        tl.hasMore ? more : tl.messages.first?.id
+    }
+
+    /// The bottom row: "thinking…" while an agent works.
+    static func last(_ tl: Timeline) -> String? {
+        tl.working.isEmpty ? tl.messages.last?.id : working
+    }
+
+    /// Without an animation: an animated jump over rows not drawn yet
+    /// runs to a guessed offset, and the rows measured on the way move
+    /// the target under it.
+    static func now(_ body: () -> Void) {
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t, body)
+    }
+
+    /// To `id` at once, and (`again`) twice more as the rows drawn on
+    /// arrival get measured, unless a finger has taken the list or another
+    /// jump (`fling.jumps`) has been made by then.
+    static func to(_ id: String, anchor: UnitPoint, position: Binding<ScrollPosition>, fling: Fling,
+                   again: Bool = true) {
+        fling.stop()
+        fling.jumps += 1
+        let n = fling.jumps
+        now { position.wrappedValue.scrollTo(id: id, anchor: anchor) }
+        guard again else { return }
+        for delay in [0.15, 0.4] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                if fling.busy || fling.jumps != n { return }
+                now { position.wrappedValue.scrollTo(id: id, anchor: anchor) }
+            }
         }
     }
 }
@@ -110,6 +210,180 @@ struct Edges: Equatable {
         bottom = g.visibleRect.maxY >= g.contentSize.height - 80
     }
 }
+
+/// At the bottom, stay at the bottom: `down` scrolls to the last row by its
+/// id, which draws it, rather than to a guessed offset. When the list's box
+/// changed height (the keyboard, the compose box growing, the pager) and
+/// you were near the bottom; when the content changed height (the last row
+/// grew, rows measured) and you were right at it. Not while a finger or a
+/// fling moves the list: a row measured as you scroll up must not pull you
+/// back down, and dragging the keyboard down shrinks the box under you.
+///
+/// And never blank: scrolled past the content, or no row on screen while
+/// there are rows, for a quarter second with no finger on the list, `heal`
+/// puts it back on a row by id (see Blank).
+struct StayDown: ViewModifier {
+    let name: String
+    let fling: Fling
+    var on = true
+    /// The list has rows to show.
+    var rows = true
+    /// Heal it: false while it is hidden under a thread.
+    var watch = true
+    let down: () -> Void
+    let heal: (_ to: Heal) -> Void
+    @State private var blank = Blank()
+
+    /// Where a heal goes: the row the list was holding (its scroll
+    /// position), else the first or the last row.
+    enum Heal { case kept, first, last }
+
+    private struct Box: Equatable {
+        var bottom: Bool
+        /// Right at the bottom, not just near it.
+        var end: Bool
+        var height: CGFloat
+        var content: CGFloat
+        /// Scrolled past the content: nothing on screen to draw.
+        var past: Bool
+        /// Past it upwards, above the first row.
+        var above: Bool
+
+        init(_ g: ScrollGeometry) {
+            bottom = Edges(g).bottom
+            end = g.visibleRect.maxY >= g.contentSize.height - 4
+            height = g.containerSize.height - g.contentInsets.top - g.contentInsets.bottom
+            content = g.contentSize.height
+            above = g.visibleRect.maxY < 0
+            past = g.visibleRect.minY > g.contentSize.height || above
+        }
+    }
+
+    func body(content: Content) -> some View {
+        // The latest closures: a heal a quarter second from now must aim
+        // at the rows as they are then.
+        let _ = blank.set(name: name, fling: fling, rows: rows && watch, heal: heal)
+        content
+            .onScrollGeometryChange(for: Box.self, of: Box.init) { old, now in
+                if now.past != old.past {
+                    scrollLog.info("\(name, privacy: .public): past the content \(now.past)")
+                }
+                blank.past = now.past
+                blank.above = now.above
+                blank.watch()
+                let box = old.bottom && old.height != now.height
+                let grew = old.end && old.content != now.content
+                guard on, box || grew else { return }
+                if fling.busy { return }
+                scrollLog.debug("\(name, privacy: .public): box \(Double(old.height)) -> \(Double(now.height)), content \(Double(old.content)) -> \(Double(now.content)), staying down")
+                down()
+            }
+            // Any part of a row counts: a row taller than the screen is
+            // never half on it.
+            .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.01) { ids in
+                let none = ids.isEmpty
+                if none != blank.none {
+                    scrollLog.info("\(name, privacy: .public): no row on screen \(none)")
+                }
+                blank.none = none
+                blank.watch()
+            }
+            .onChange(of: rows && watch) { _, _ in blank.watch() }
+            // Its page swiped into view in the tab pager: look again.
+            .onScrollVisibilityChange(threshold: 0.5) { _ in blank.watch() }
+    }
+}
+
+/// StayDown's blank watch. A class, so a check a quarter second later
+/// reads the list as it is then. It cannot loop: three heals per blank
+/// (the row it held, then the near end, then the other end), six in any
+/// ten seconds, then it logs that it gave up and waits for rows again.
+private final class Blank {
+    private var name = ""
+    private var fling: Fling?
+    private var heal: (StayDown.Heal) -> Void = { _ in }
+    private var rows = false
+    var past = false
+    var above = false
+    /// No row on screen.
+    var none = false
+    /// Bumped when rows show again: checks of the old blank stop.
+    private var episode = 0
+    private var pending = false
+    private var tries = 0
+    private var waits = 0
+    private var gaveUp = false
+    private var heals: [Date] = []
+
+    private var stuck: Bool { rows && (past || none) }
+
+    func set(name: String, fling: Fling, rows: Bool, heal: @escaping (StayDown.Heal) -> Void) {
+        self.name = name
+        self.fling = fling
+        self.rows = rows
+        self.heal = heal
+    }
+
+    func watch() {
+        guard stuck else {
+            if tries > 0 {
+                scrollLog.info("\(self.name, privacy: .public): rows back after \(self.tries) heal(s)")
+            }
+            if pending || tries > 0 || waits > 0 || gaveUp { episode += 1 }
+            pending = false
+            tries = 0
+            waits = 0
+            gaveUp = false
+            return
+        }
+        // A new look, on a new event: the minute of waiting starts over.
+        if !pending {
+            waits = 0
+            later(episode)
+        }
+    }
+
+    private func later(_ e: Int) {
+        pending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.check(e) }
+    }
+
+    private func check(_ e: Int) {
+        guard e == episode else { return }
+        pending = false
+        guard stuck, !gaveUp else { return }
+        // A finger or a fling on the list, or its page is off screen:
+        // look again, for a minute at most.
+        if let f = fling, f.busy || !f.onScreen {
+            if waits < 240 {
+                waits += 1
+                later(e)
+            }
+            return
+        }
+        let now = Date()
+        heals.removeAll { now.timeIntervalSince($0) > 10 }
+        guard tries < 3, heals.count < 6 else {
+            gaveUp = true
+            scrollLog.error("\(self.name, privacy: .public): still blank after \(self.tries) heal(s), \(self.heals.count) in 10 s: gave up")
+            return
+        }
+        tries += 1
+        heals.append(now)
+        let to: StayDown.Heal
+        switch tries {
+        case 1: to = .kept
+        case 2: to = above ? .first : .last
+        default: to = above ? .last : .first
+        }
+        scrollLog.info("\(self.name, privacy: .public): healing (\(self.past ? "past the content" : "no row on screen", privacy: .public)), try \(self.tries), to the \(String(describing: to), privacy: .public) row")
+        heal(to)
+        // And look again once the jump has landed.
+        later(e)
+    }
+}
+
+let scrollLog = Logger(subsystem: "com.lucianhymer.buzzvim", category: "scroll")
 
 /// Round ↑ and ↓ at the side of a list, each while you are away from that
 /// end. The status-bar tap can't do it: there is a list per tab.
@@ -196,6 +470,23 @@ struct JumpChip: View {
 /// scrollTo is overridden by it and the top/bottom buttons go nowhere.
 final class Fling {
     weak var view: UIScrollView?
+    /// Jumps made: a re-scroll still pending from an older one stands down.
+    var jumps = 0
+
+    /// A finger on the list, or a fling still running.
+    var busy: Bool {
+        guard let v = view else { return false }
+        return v.isTracking || v.isDragging || v.isDecelerating
+    }
+
+    /// Mostly inside the window: a neighbour page of the tab pager is not.
+    /// Unknown (no view found yet) counts as on screen.
+    var onScreen: Bool {
+        guard let v = view else { return true }
+        guard let w = v.window else { return false }
+        let r = v.convert(v.bounds, to: w)
+        return r.intersection(w.bounds).width > r.width / 2
+    }
 
     func stop() {
         guard let v = view, v.isDecelerating || v.isDragging else { return }
@@ -259,9 +550,12 @@ struct MessageRow: View, Equatable {
     let showReplies: Bool
     /// The newest activity here: marked so it's easy to find.
     var latest = false
+    /// Over the list, not the row ([`Covers`]): a shortened message whole,
+    /// by id; the message's images full screen.
+    var showFull: (String) -> Void = { _ in }
+    var showImages: (Viewer) -> Void = { _ in }
     @Environment(\.theme) private var theme
     @Environment(Model.self) private var model
-    @State private var viewer: Viewer?
 
     var body: some View {
         let m = message
@@ -313,12 +607,21 @@ struct MessageRow: View, Equatable {
                                root: root ?? m.id)
                     }
                 }
+                // Rust cut a long message short (ffi `clip`): drawn whole,
+                // one tab of them took gigabytes.
+                if m.shortened {
+                    Text("shortened · show all")
+                        .font(.small)
+                        .foregroundStyle(theme.accent)
+                        .accessibilityAddTraits(.isButton)
+                        .onTapGesture { showFull(m.id) }
+                }
                 let images = m.media.filter { $0.mime.hasPrefix("image/") || $0.mime.isEmpty }
                 ForEach(Array(images.enumerated()), id: \.offset) { i, x in
                     RelayImage(client: client, url: x.url, width: x.width, height: x.height)
                         .frame(maxHeight: 260)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
-                        .onTapGesture { viewer = Viewer(urls: images.map(\.url), start: i) }
+                        .onTapGesture { showImages(Viewer(urls: images.map(\.url), start: i)) }
                 }
                 if m.state == .failed {
                     Text("not sent · tap to send again")
@@ -354,9 +657,6 @@ struct MessageRow: View, Equatable {
                 }
             }
             .opacity(m.state == .sending ? 0.55 : 1)
-            .fullScreenCover(item: $viewer) { v in
-                ImagePager(client: client, viewer: v)
-            }
         }
     }
 
@@ -366,6 +666,36 @@ struct MessageRow: View, Equatable {
             return nil
         }.joined(separator: " ")
         return "\(m.authorName) " + t.trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+    }
+}
+
+/// A message id, for the "show all" sheet.
+struct FullOf: Identifiable {
+    let id: String
+}
+
+/// What a row opens, presented by its list: a shortened message whole
+/// (its text fetched as the sheet opens: the list doesn't carry it), its
+/// images full screen. Not on the row: a lazy list drops a row that
+/// scrolls away (a new message scrolls to the end under the sheet), and
+/// a presentation on a dropped row goes with it.
+struct Covers: ViewModifier {
+    let client: Client
+    let channel: String
+    @Binding var full: FullOf?
+    @Binding var viewer: Viewer?
+
+    func body(content: Content) -> some View {
+        content
+            .fullScreenCover(item: $viewer) { v in
+                ImagePager(client: client, viewer: v)
+            }
+            .sheet(item: $full) { f in
+                FullText(text: client.fullText(channel: channel, id: f.id) ?? "")
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .modifier(Themed())
+            }
     }
 }
 
@@ -435,6 +765,28 @@ func ago(_ at: UInt64) -> String {
     case ..<3600: return "\(s / 60)m ago"
     case ..<86_400: return "\(s / 3600)h ago"
     default: return "\(s / 86_400)d ago"
+    }
+}
+
+/// A whole long message, as plain text. A UITextView lays out and draws
+/// only what is on screen, where a SwiftUI Text draws all of it at once.
+struct FullText: UIViewRepresentable {
+    let text: String
+    @Environment(\.theme) private var theme
+
+    func makeUIView(context: Context) -> UITextView {
+        let v = UITextView()
+        v.isEditable = false
+        v.isSelectable = true
+        v.textContainerInset = UIEdgeInsets(top: 24, left: 18, bottom: 24, right: 18)
+        return v
+    }
+
+    func updateUIView(_ v: UITextView, context: Context) {
+        if v.text != text { v.text = text }
+        v.font = UIFont(name: "FiraMono-Regular", size: 14) ?? .monospacedSystemFont(ofSize: 14, weight: .regular)
+        v.textColor = UIColor(theme.text)
+        v.backgroundColor = UIColor(theme.canvas)
     }
 }
 

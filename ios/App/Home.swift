@@ -147,6 +147,8 @@ struct Home: View {
         }
         .onChange(of: tabs.map(\.id)) { _, _ in settle(client.tabs()) }
         .onChange(of: selected) { _, now in
+            Crash.shared.tab = tabs.first { $0.id == now }?.label ?? now ?? ""
+            Crash.shared.crumb("tab")
             client.openChannel(channel: channelPage(now))
             if fallback {
                 fallback = false
@@ -320,7 +322,7 @@ struct Home: View {
     private func page(_ id: String, _ label: String) -> some View {
         ZStack {
             let thread = threads[id]
-            ChannelView(client: client, channel: id) { root in
+            ChannelView(client: client, channel: id, covered: thread != nil) { root in
                 show(id, Route(channel: id, root: root))
             }
             .opacity(thread == nil ? 1 : 0)
@@ -354,6 +356,13 @@ struct Home: View {
         if let w = wanted, w != selected, here(w) {
             selected = w
         } else if let s = selected, here(s) {
+            // A restored tab never changes `selected`: name it in the crumbs
+            // here (build 48's crumbs said tab= for a tab that was open).
+            let label = (tabs.first { $0.id == s }?.label ?? s) + (threads[s] == nil ? "" : " › thread")
+            if Crash.shared.tab != label {
+                Crash.shared.tab = label
+                Crash.shared.crumb("tab restored")
+            }
             client.openChannel(channel: channelPage(s))
         } else if let first = tabs.first?.id, first != selected {
             fallback = true
@@ -407,7 +416,10 @@ struct Header: View {
                     .padding(.horizontal, 22)
                     .padding(.top, -8)
                     .contentShape(Rectangle())
-                    .onTapGesture { showChecklist = true }
+                    .onTapGesture {
+                        Crash.shared.crumb("loop line tap")
+                        showChecklist = true
+                    }
             } else if channelPage(selected) != nil, flags > 0 {
                 Text("⚑ \(flags) need you")
                     .font(.small)
@@ -416,6 +428,7 @@ struct Header: View {
                     .padding(.top, -8)
                     .contentShape(Rectangle())
                     .onTapGesture {
+                        Crash.shared.crumb("⚑ tap")
                         // The next flagged tab, oldest first and round, as `!`.
                         let next = client.nextFlagged(current: selected)
                         withAnimation(.easeOut(duration: 0.2)) { selected = next ?? selected }

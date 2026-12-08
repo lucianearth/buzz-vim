@@ -15,11 +15,16 @@ struct ThreadView: View {
     @Environment(Model.self) private var model
     @Environment(\.theme) private var theme
     @State private var landed = false
-    /// Where the bell key's reply is put: ScrollViewReader's scrollTo
-    /// left the thread on its root.
+    /// Put on its last row once (onAppear runs again as a pager page
+    /// comes back into range).
+    @State private var opened = false
+    /// Row-id scroll position (see RowJump): every jump, StayDown and the
+    /// heal go through it, and the bell key's reply lands here too.
     @State private var position = ScrollPosition(idType: String.self)
     @State private var edges = Edges()
     @State private var fling = Fling()
+    @State private var full: FullOf?
+    @State private var viewer: Viewer?
 
     var body: some View {
         let _ = model.version
@@ -27,14 +32,15 @@ struct ThreadView: View {
         VStack(spacing: 0) {
             ThreadBar(channel: channelName, root: tl.messages.first { $0.id == route.root }, back: back)
             GeometryReader { geo in
-            ScrollViewReader { proxy in
                 ScrollView {
-                    // Not lazy, for the same reason as the channel view.
-                    VStack(alignment: .leading, spacing: 22) {
+                    // Lazy, as the channel view: a thread can be as long.
+                    // Scrolled by row ids only, as there (see RowJump).
+                    LazyVStack(alignment: .leading, spacing: 22) {
                         ForEach(tl.messages, id: \.id) { m in
                             MessageRow(client: client, channel: route.channel, root: route.root, message: m,
                                        showReplies: false,
-                                       latest: m.id == tl.latest)
+                                       latest: m.id == tl.latest,
+                                       showFull: { full = FullOf(id: $0) }, showImages: { viewer = $0 })
                                 .equatable()
                                 .contentShape(Rectangle())
                                 .onTapGesture(count: 2) { client.thumbsUp(target: m.id) }
@@ -42,8 +48,8 @@ struct ThreadView: View {
                         }
                         if !tl.working.isEmpty {
                             Working(names: tl.working)
+                                .id(RowJump.working)
                         }
-                        Color.clear.frame(height: 1).id("end")
                     }
                     .scrollTargetLayout()
                     .padding(.horizontal, 22)
@@ -54,15 +60,29 @@ struct ThreadView: View {
                 }
                 // Opened on a reply by the bell key: hold the top, so a
                 // keyboard the user brings up doesn't push the reply off screen.
-                .defaultScrollAnchor(route.focus == nil ? .bottom : .top)
-                .defaultScrollAnchor(route.focus == nil ? .bottom : .top, for: .sizeChanges)
-                .scrollPosition($position, anchor: .top)
+                // Not for size changes, as in the channel view: the content
+                // height is a guess until the rows are measured. The row at
+                // the anchor holds the place, StayDown the bottom.
+                .defaultScrollAnchor(route.focus == nil ? .bottom : .top, for: .initialOffset)
+                .scrollPosition($position, anchor: route.focus == nil ? .bottom : .top)
                 .scrollDismissesKeyboard(.interactively)
                 .onScrollGeometryChange(for: Edges.self, of: Edges.init) { _, now in edges = now }
+                .modifier(StayDown(name: "thread \(route.root)", fling: fling, on: route.focus == nil,
+                                   rows: !tl.messages.isEmpty) {
+                    jump(RowJump.last(tl), .bottom, again: false)
+                } heal: { to in
+                    let held: UnitPoint = route.focus == nil ? .bottom : .top
+                    switch to {
+                    case .kept: jump(position.viewID(type: String.self) ?? RowJump.last(tl), held)
+                    case .first: jump(tl.messages.first?.id, .top)
+                    case .last: jump(RowJump.last(tl), .bottom)
+                    }
+                })
                 .overlay(alignment: .bottomTrailing) {
                     EdgeButtons(edges: edges) { top in
-                        fling.stop()
-                        withAnimation(.easeOut(duration: 0.25)) { position.scrollTo(edge: top ? .top : .bottom) }
+                        // By id, not by edge: the edges are where the
+                        // guessed content height ends.
+                        jump(top ? tl.messages.first?.id : RowJump.last(tl), top ? .top : .bottom)
                     }
                 }
                 .overlay(alignment: .bottomLeading) {
@@ -81,22 +101,34 @@ struct ThreadView: View {
                     }
                 }
                 .overlay(alignment: .bottom) { JumpChip() }
-                .onChange(of: tl.messages.last?.id) { _, _ in
+                .onChange(of: tl.messages.last?.id) { old, _ in
                     // Opened on a reply by the bell key: stay on it.
                     guard route.focus == nil else { return }
-                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) }
+                    if old != nil, edges.bottom, let id = RowJump.last(tl) {
+                        fling.jumps += 1
+                        withAnimation(.easeOut(duration: 0.2)) { position.scrollTo(id: id, anchor: .bottom) }
+                    } else {
+                        jump(RowJump.last(tl), .bottom)
+                    }
+                }
+                // Not opened by the bell: the last row, by id (the first
+                // offset is a guess).
+                .onAppear {
+                    guard !opened, route.focus == nil else { return }
+                    opened = true
+                    jump(RowJump.last(tl), .bottom, again: false)
                 }
                 // The bell key: the first new reply at the top, once it has
                 // loaded, and again after the push settles.
                 .onAppear { land(tl) }
                 .onChange(of: tl.messages.count) { _, _ in land(tl) }
             }
-            }
         }
         .background(theme.canvas)
         .safeAreaInset(edge: .bottom) {
             ComposeBar(client: client, channel: route.channel, root: route.root, hint: "reply…")
         }
+        .modifier(Covers(client: client, channel: route.channel, full: $full, viewer: $viewer))
         // Open (load, mark read) only while its tab is on screen.
         .onChange(of: active, initial: true) { was, now in
             if now {
@@ -113,6 +145,11 @@ struct ThreadView: View {
         }
     }
 
+    private func jump(_ id: String?, _ anchor: UnitPoint, again: Bool = true) {
+        guard let id else { return }
+        RowJump.to(id, anchor: anchor, position: $position, fling: fling, again: again)
+    }
+
     private func land(_ tl: Timeline) {
         guard !landed, let f = route.focus, tl.messages.contains(where: { $0.id == f }) else { return }
         landed = true
@@ -120,7 +157,10 @@ struct ThreadView: View {
         Logger(subsystem: "com.lucianhymer.buzzvim", category: "bell")
             .info("thread \(route.root, privacy: .public): reply \(f, privacy: .public) at \(i) of \(tl.messages.count)")
         for delay in [0.05, 0.35, 0.7] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { position.scrollTo(id: f, anchor: .top) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                if fling.busy { return }
+                jump(f, .top, again: false)
+            }
         }
     }
 }

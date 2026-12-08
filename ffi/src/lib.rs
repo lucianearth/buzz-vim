@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
 mod control;
+mod crash;
 mod pairing;
 mod pq;
 mod push;
@@ -44,6 +45,7 @@ pub use control::{
     ControlOverview, ControlReaction, ControlRequest, ControlRow, ControlSeat, ControlSeries,
     ControlStatusDay, ControlTable, ControlTile, ControlUnit, DeltaTone, control_value_label,
 };
+pub use crash::{CrashReport, crash_report, force_panic, install_panic_hook, post_crash_report};
 pub use pairing::{PairStep, Pairing};
 pub use push::{PushChallenge, PushDelegation, PushNote, PushRelay};
 pub use routing::{
@@ -229,6 +231,11 @@ pub struct Message {
     pub state: SendState,
     /// The agent's Claude model, short (`fable`), "" when untagged.
     pub model: String,
+    /// `segments` were cut short ([`clip`]): [`Client::full_text`] has
+    /// the whole text, which the app shows on request in a view that draws
+    /// only what is on screen. Not carried here: every list redraw copies
+    /// each message across, and #control's notes run to 400 KB each.
+    pub shortened: bool,
 }
 
 #[derive(uniffi::Record, Clone)]
@@ -591,7 +598,8 @@ struct Engine {
     archived: HashSet<String>,
     /// Our sends the relay hasn't confirmed: id -> event.
     sending: HashMap<String, Event>,
-    failed: HashMap<String, Event>,
+    /// Sends the relay refused or that didn't get through: id -> (event, why).
+    failed: HashMap<String, (Event, String)>,
     notices: Vec<String>,
     checklists: Checklists,
     /// The owner's saved channel modes (kind 30078 `buzz-mode:`).
@@ -606,6 +614,43 @@ struct Engine {
 
 fn now() -> u64 {
     nostr::Timestamp::now().as_secs()
+}
+
+/// The keys for `secret`, and the NIP-OA tag a managed agent's key also
+/// needs (simulator runs).
+fn login(secret: &str, auth_tag: Option<&str>) -> Result<(Keys, Option<Tag>), BuzzError> {
+    let keys = Keys::parse(secret.trim())
+        .map_err(|e| BuzzError::Failed(format!("that isn't a private key: {e}")))?;
+    let auth = match auth_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(json) => {
+            buzz_sdk::nip_oa::verify_auth_tag(json, &keys.public_key())
+                .map_err(|e| BuzzError::Failed(format!("bad auth tag: {e}")))?;
+            Some(
+                buzz_sdk::nip_oa::parse_auth_tag(json)
+                    .map_err(|e| BuzzError::Failed(format!("bad auth tag: {e}")))?,
+            )
+        }
+        None => None,
+    };
+    Ok((keys, auth))
+}
+
+/// `text` with a link line per attachment: an image or video embeds,
+/// anything else (a crash report's JSON) is a plain link, so Desktop draws
+/// a file card, not a broken image.
+fn with_links(text: &str, attachments: &[Attachment]) -> String {
+    let mut content = text.trim_end().to_string();
+    for a in attachments {
+        let link = if a.mime.starts_with("video/") {
+            "![video]"
+        } else if a.mime.starts_with("image/") {
+            "![image]"
+        } else {
+            "[file]"
+        };
+        content.push_str(&format!("\n{link}({})", a.url));
+    }
+    content.trim_start_matches('\n').to_string()
 }
 
 #[derive(uniffi::Object)]
@@ -638,20 +683,7 @@ impl Client {
         auth_tag: Option<String>,
         listener: Box<dyn Listener>,
     ) -> Result<Arc<Self>, BuzzError> {
-        let keys = Keys::parse(secret.trim())
-            .map_err(|e| BuzzError::Failed(format!("that isn't a private key: {e}")))?;
-        // A managed agent's key also needs its NIP-OA tag (simulator runs).
-        let auth = match auth_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(json) => {
-                buzz_sdk::nip_oa::verify_auth_tag(json, &keys.public_key())
-                    .map_err(|e| BuzzError::Failed(format!("bad auth tag: {e}")))?;
-                Some(
-                    buzz_sdk::nip_oa::parse_auth_tag(json)
-                        .map_err(|e| BuzzError::Failed(format!("bad auth tag: {e}")))?,
-                )
-            }
-            None => None,
-        };
+        let (keys, auth) = login(&secret, auth_tag.as_deref())?;
         let _guard = RT.enter();
         let relay = Relay::new(&relay_url, keys.clone(), auth.clone())?;
         let (live_tx, live_rx) = mpsc::unbounded_channel::<Live>();
@@ -1105,6 +1137,13 @@ impl Client {
         e.sending.keys().chain(e.failed.keys()).cloned().collect()
     }
 
+    /// Why a send of ours failed (the relay's refusal or the network
+    /// error); None while it is still sending, or once confirmed.
+    pub fn send_failed(&self, id: String) -> Option<String> {
+        let e = self.engine.lock().unwrap();
+        e.failed.get(&id).map(|(_, why)| why.clone())
+    }
+
     pub fn load_older(&self, channel: String) {
         let mut e = self.engine.lock().unwrap();
         if let Some(Some(cursor)) = e.cursors.get(&channel).cloned() {
@@ -1112,6 +1151,12 @@ impl Client {
                 e.window(&channel, Some(cursor));
             }
         }
+    }
+
+    /// A shortened message's whole text ([`Message::shortened`]), for the
+    /// "show all" view.
+    pub fn full_text(&self, channel: String, id: String) -> Option<String> {
+        self.engine.lock().unwrap().full_text(&channel, &id)
     }
 
     pub fn timeline(&self, channel: String) -> Timeline {
@@ -1291,7 +1336,7 @@ impl Client {
     /// Send a failed message's event again, unchanged.
     pub fn retry(&self, id: String) {
         let mut e = self.engine.lock().unwrap();
-        if let Some(ev) = e.failed.remove(&id) {
+        if let Some((ev, _)) = e.failed.remove(&id) {
             let channel = model::tag(&ev, "h").unwrap_or_default().to_string();
             e.publish_message(ev, channel, vec![]);
         }
@@ -1300,7 +1345,7 @@ impl Client {
     /// Drop a failed message and hand its text back for the compose box.
     pub fn discard(&self, id: String) -> Option<String> {
         let mut e = self.engine.lock().unwrap();
-        let ev = e.failed.remove(&id)?;
+        let (ev, _) = e.failed.remove(&id)?;
         e.store.remove_message(&id);
         Some(ev.content.clone())
     }
@@ -2222,7 +2267,7 @@ impl Engine {
                     if e.to_string().starts_with("relay rejected") {
                         self.notices.push(format!("not sent: {e}"));
                     }
-                    self.failed.insert(id, ev);
+                    self.failed.insert(id, (ev, e.to_string()));
                 }
             }
         }
@@ -2396,16 +2441,7 @@ impl Engine {
         attachments: &[Attachment],
         to: &[String],
     ) -> Result<String, BuzzError> {
-        let mut content = text.trim_end().to_string();
-        for a in attachments {
-            let label = if a.mime.starts_with("video/") {
-                "video"
-            } else {
-                "image"
-            };
-            content.push_str(&format!("\n![{label}]({})", a.url));
-        }
-        let content = content.trim_start_matches('\n').to_string();
+        let content = with_links(&text, attachments);
         if content.is_empty() {
             return Ok(String::new());
         }
@@ -2665,8 +2701,9 @@ impl Engine {
         });
     }
 
-    fn view(&self, ch: &model::Channel, m: &model::Message) -> Message {
-        let me = &self.store.me;
+    /// The text a message row shows, before [`clip`]: image lines for
+    /// its media dropped, a system event named.
+    fn body(m: &model::Message) -> String {
         let body: String = m
             .content
             .lines()
@@ -2678,6 +2715,17 @@ impl Engine {
             .collect::<Vec<_>>()
             .join("\n");
         let body = if m.system { system_text(&body) } else { body };
+        body.trim_end().to_string()
+    }
+
+    fn full_text(&self, channel: &str, id: &str) -> Option<String> {
+        let m = self.store.channels.get(channel)?.messages.get(id)?;
+        Some(Self::body(m))
+    }
+
+    fn view(&self, ch: &model::Channel, m: &model::Message) -> Message {
+        let me = &self.store.me;
+        let body = Self::body(m);
         let reactions = self
             .store
             .reactions
@@ -2725,23 +2773,22 @@ impl Engine {
         } else {
             SendState::Sent
         };
+        let mut segments = segments(&body);
+        for seg in &mut segments {
+            if let Segment::PqMessage { id, unasked, .. } = seg
+                && let Some(names) = self.store.pq_unasked_names(ch, &m.author, id)
+            {
+                *unasked = names;
+            }
+        }
+        let shortened = clip(&mut segments);
         Message {
             id: m.id.clone(),
             author: m.author.clone(),
             author_name: self.store.name_of(&m.author),
             is_agent: self.is_agent(&m.author),
             at: m.created_at,
-            segments: {
-                let mut s = segments(body.trim_end());
-                for seg in &mut s {
-                    if let Segment::PqMessage { id, unasked, .. } = seg
-                        && let Some(names) = self.store.pq_unasked_names(ch, &m.author, id)
-                    {
-                        *unasked = names;
-                    }
-                }
-                s
-            },
+            segments,
             mention_names: m
                 .mentions
                 .iter()
@@ -2776,8 +2823,146 @@ impl Engine {
                 .as_deref()
                 .filter(|_| self.is_agent(&m.author))
                 .map_or_else(String::new, |id| model::short_model(id).to_string()),
+            shortened,
         }
     }
+}
+
+/// What one message may draw in a list. SwiftUI draws each text and code
+/// block whole, at about 4 KB per character on a 3x phone, and a code
+/// block scrolls sideways at its longest line: #control's
+/// `control-details` fences (300 lines of 1400 columns) made one tab ask
+/// for gigabytes, and jetsam killed the app seconds after launch (build
+/// 48, 2026-12-08). The lists are lazy now, so this bounds one row.
+pub(crate) const CODE_LINES: usize = 30;
+pub(crate) const CODE_COLS: usize = 120;
+const TEXT_CHARS: usize = 3000;
+/// The budget across all of a message's text and code segments, in
+/// characters as [`cost`] counts them.
+pub(crate) const MESSAGE_CHARS: usize = 6000;
+/// A line costs at least this many characters, however short: it is as
+/// tall as a full one, so 3000 newlines can't draw 3000 lines.
+const LINE_MIN: usize = 40;
+/// What a code block's frame (padding, label, gap) costs on top of its
+/// lines: many one-character blocks can't draw a tall row either.
+const BLOCK_MIN: usize = 2 * LINE_MIN;
+
+/// Counts what text costs to draw, a character at a time: each line its
+/// characters and its break, at least [`LINE_MIN`]. A line ends where
+/// SwiftUI ends one: at '\r', U+0085, U+2028 and U+2029 too, not only
+/// '\n' (a '\r' progress bar is one Rust line and hundreds drawn).
+#[derive(Default)]
+struct Meter {
+    spent: usize,
+    line: usize,
+    prev: char,
+}
+
+impl Meter {
+    fn step(&mut self, ch: char) {
+        self.spent += 1;
+        let crlf = ch == '\n' && self.prev == '\r';
+        self.prev = ch;
+        if crlf {
+            return;
+        }
+        self.line += 1;
+        if matches!(ch, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}') {
+            // The line ends: charge it up to a full one.
+            self.spent += LINE_MIN.saturating_sub(self.line);
+            self.line = 0;
+        }
+    }
+}
+
+/// What `text` costs to draw ([`Meter`]), its last line charged as full.
+fn cost(text: &str) -> usize {
+    let mut m = Meter::default();
+    text.chars().for_each(|c| m.step(c));
+    m.spent + LINE_MIN.saturating_sub(m.line).max(1)
+}
+
+/// Cut `segs` down to the limits above; text and code past the budget go
+/// (pq cards stay). True when anything was cut.
+fn clip(segs: &mut Vec<Segment>) -> bool {
+    let mut left = MESSAGE_CHARS;
+    let mut cut = false;
+    segs.retain_mut(|seg| {
+        let (shown, c) = match seg {
+            Segment::Text { text } if left > 0 => {
+                let (t, c) = clip_text(text, TEXT_CHARS.min(left));
+                *text = t;
+                (cost(text), c)
+            }
+            Segment::Code { body, .. } if left > 0 => {
+                let (b, c) = clip_code(body, left.saturating_sub(BLOCK_MIN));
+                *body = b;
+                (cost(body) + BLOCK_MIN, c)
+            }
+            Segment::Text { .. } | Segment::Code { .. } => {
+                cut = true;
+                return false;
+            }
+            _ => return true,
+        };
+        left = left.saturating_sub(shown);
+        cut |= c;
+        true
+    });
+    cut
+}
+
+/// What fits in `max` as [`Meter`] counts it (each line at least
+/// [`LINE_MIN`]), ending at a line or word break when one is near, then
+/// "…".
+fn clip_text(text: &str, max: usize) -> (String, bool) {
+    let mut m = Meter::default();
+    let mut end = None;
+    for (i, ch) in text.char_indices() {
+        m.step(ch);
+        if m.spent > max {
+            end = Some(i);
+            break;
+        }
+    }
+    let Some(end) = end else {
+        return (text.to_string(), false);
+    };
+    let head = &text[..end];
+    let at = head
+        .rfind('\n')
+        .filter(|&i| i >= end * 4 / 5)
+        .or_else(|| head.rfind(' ').filter(|&i| i >= end * 4 / 5))
+        .unwrap_or(end);
+    (format!("{}…", head[..at].trim_end()), true)
+}
+
+/// At most [`CODE_LINES`] lines of [`CODE_COLS`] columns, and `max`
+/// characters in all.
+pub(crate) fn clip_code(body: &str, max: usize) -> (String, bool) {
+    let total = body.lines().count();
+    let mut cut = false;
+    let mut out: Vec<String> = vec![];
+    let mut n = 0;
+    for line in body.lines().take(CODE_LINES) {
+        let (l, c) = clip_text(line, CODE_COLS);
+        n += cost(&l);
+        if n > max {
+            cut = true;
+            break;
+        }
+        cut |= c;
+        out.push(l);
+    }
+    if out.len() < total {
+        cut = true;
+        out.push(format!("… {} more lines", total - out.len()));
+    }
+    // Uncut, the block stays byte for byte (CRLF, a last blank line).
+    if !cut {
+        return (body.to_string(), false);
+    }
+    (out.join("\n"), cut)
 }
 
 fn system_text(raw: &str) -> String {
@@ -2880,6 +3065,144 @@ mod tests {
         // Without pq blocks nothing is dropped, an empty fence included.
         let empty = segments("```\n```");
         assert!(matches!(&empty[..], [Segment::Code { body, .. }] if body.is_empty()));
+    }
+
+    /// What a message row draws is bounded, whatever was posted: a
+    /// #control note's `control-details` fence (300 lines of ~1400 columns,
+    /// as on 2026-12-08) drew a 1400-column-wide block per note and the
+    /// tab took gigabytes. The whole text rides along for the full view.
+    #[test]
+    fn a_huge_message_draws_a_bounded_preview() {
+        let mut e = engine();
+        let row = format!("{{\"k\": \"{}\"}},", "x".repeat(1400));
+        let details = vec![row; 300].join("\n");
+        let text = format!(
+            "{}\n```json control-details\n{details}\n```\nafter\n```\n{}\n```",
+            "word ".repeat(2000),
+            pq::pq_request("db password".into()).block,
+        );
+        let ch = e.store.channel_mut("c");
+        ch.messages.insert(
+            "m".into(),
+            model::Message {
+                id: "m".into(),
+                content: text.clone(),
+                ..Default::default()
+            },
+        );
+        let ch = &e.store.channels["c"];
+        let m = e.view(ch, &ch.messages["m"]);
+        let mut chars = 0;
+        for seg in &m.segments {
+            match seg {
+                Segment::Text { text } => {
+                    assert!(text.chars().count() <= TEXT_CHARS + 1);
+                    chars += text.chars().count();
+                }
+                Segment::Code { body, .. } => {
+                    assert!(
+                        body.lines().count() <= CODE_LINES + 1,
+                        "{}",
+                        body.lines().count()
+                    );
+                    assert!(body.lines().all(|l| l.chars().count() <= CODE_COLS + 1));
+                    chars += body.chars().count();
+                }
+                _ => {}
+            }
+        }
+        assert!(chars <= MESSAGE_CHARS + 100, "{chars}");
+        // The pq card past the budget still shows; the full text is kept.
+        assert!(
+            m.segments
+                .iter()
+                .any(|s| matches!(s, Segment::PqRequest { .. }))
+        );
+        assert!(m.shortened);
+        assert_eq!(e.full_text("c", "m").as_deref(), Some(text.trim_end()));
+        // A long code line alone is cut too; a short message is untouched.
+        let mut long = segments(&format!("```\n{}\n```", "y".repeat(5000)));
+        assert!(clip(&mut long));
+        assert!(
+            matches!(&long[..], [Segment::Code { body, .. }] if body.chars().count() == CODE_COLS + 1)
+        );
+        let mut short = segments("hi\n```\nlet a = 1;\n```");
+        assert!(!clip(&mut short));
+        assert!(matches!(&short[1], Segment::Code { body, .. } if body == "let a = 1;"));
+    }
+
+    /// Rows a message draws, as the list lays them out: each text line,
+    /// each code line, and a code block's frame as two more.
+    fn drawn_lines(segs: &[Segment]) -> usize {
+        segs.iter()
+            .map(|s| match s {
+                Segment::Text { text } => text.split('\n').count(),
+                Segment::Code { body, .. } => body.split('\n').count() + 2,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Characters alone don't bound a row's height: 5000 newlines, or 2000
+    /// one-character code blocks, are few characters and very tall. Each
+    /// line and block is charged a minimum, so the drawn lines stay near
+    /// MESSAGE_CHARS / LINE_MIN.
+    #[test]
+    fn a_tall_message_of_short_lines_is_bounded_too() {
+        let most = MESSAGE_CHARS / LINE_MIN + 2;
+        let mut lines = segments(&"a\n".repeat(5000));
+        assert!(clip(&mut lines));
+        let n = drawn_lines(&lines);
+        assert!(n <= TEXT_CHARS / LINE_MIN + 2, "{n}");
+        let mut blocks = segments(&"```\nx\n```\n".repeat(2000));
+        assert!(clip(&mut blocks));
+        let n = drawn_lines(&blocks);
+        assert!(n <= most, "{n}");
+        assert!(blocks.len() < 100, "{}", blocks.len());
+        let mut mixed = segments(&"t\n```\n\n\n\n```\n".repeat(2000));
+        assert!(clip(&mut mixed));
+        let n = drawn_lines(&mixed);
+        assert!(n <= most, "{n}");
+        // SwiftUI breaks lines at '\r' and U+2028 too: a progress bar of
+        // carriage returns is as tall as its returns, in text or code.
+        let breaks = |segs: &[Segment]| -> usize {
+            segs.iter()
+                .map(|s| match s {
+                    Segment::Text { text: t } | Segment::Code { body: t, .. } => t
+                        .chars()
+                        .filter(|c| matches!(c, '\n' | '\r' | '\u{2028}'))
+                        .count(),
+                    _ => 0,
+                })
+                .sum()
+        };
+        let mut bar = segments(&" 45%\r".repeat(2000));
+        assert!(clip(&mut bar));
+        assert!(
+            breaks(&bar) <= TEXT_CHARS / LINE_MIN + 2,
+            "{}",
+            breaks(&bar)
+        );
+        let mut sep = segments(&"x\u{2028}".repeat(2000));
+        assert!(clip(&mut sep));
+        assert!(
+            breaks(&sep) <= TEXT_CHARS / LINE_MIN + 2,
+            "{}",
+            breaks(&sep)
+        );
+        let mut code = segments(&format!("```\n{}\n```", " 45%\r".repeat(2000)));
+        assert!(clip(&mut code));
+        assert!(breaks(&code) <= most, "{}", breaks(&code));
+        // CRLF is one break, not two: a CRLF list costs what a LF one does.
+        assert_eq!(cost("a\r\nb\r\n"), cost("a\nb\n") + 2);
+        // An ordinary list of short lines still shows whole.
+        let list = (1..=40)
+            .map(|i| format!("- item {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut ok = segments(&list);
+        assert!(!clip(&mut ok));
+        assert!(matches!(&ok[..], [Segment::Text { text }] if *text == list));
     }
 
     #[test]
@@ -3021,6 +3344,39 @@ mod tests {
             control: Board::new(ctl::DEFAULT_CHANNEL),
             control_open: false,
         }
+    }
+
+    /// A refused send keeps the relay's reason until it is retried or
+    /// discarded, so the crash reporter can log why a report didn't post.
+    #[test]
+    fn failed_send_keeps_why_until_retry_or_discard() {
+        let mut e = engine();
+        let ev = e
+            .relay
+            .sign(nostr::EventBuilder::text_note("report"))
+            .unwrap();
+        let id = ev.id.to_hex();
+        e.sending.insert(id.clone(), ev);
+        let c = Client {
+            engine: Arc::new(Mutex::new(e)),
+            stop: Arc::new(tokio::sync::Notify::new()),
+        };
+        assert_eq!(c.send_failed(id.clone()), None, "still sending");
+        assert_eq!(c.unconfirmed(), vec![id.clone()]);
+        c.engine.lock().unwrap().handle(Msg::Sent {
+            id: id.clone(),
+            result: Err(anyhow::anyhow!(
+                "relay rejected: restricted: relay_membership_required"
+            )),
+        });
+        assert_eq!(
+            c.send_failed(id.clone()).as_deref(),
+            Some("relay rejected: restricted: relay_membership_required")
+        );
+        assert_eq!(c.unconfirmed(), vec![id.clone()], "failed is unconfirmed");
+        assert_eq!(c.discard(id.clone()).as_deref(), Some("report"));
+        assert_eq!(c.send_failed(id.clone()), None);
+        assert!(c.unconfirmed().is_empty());
     }
 
     /// The phone's mode picker takes the core's paths: a saved pick shows

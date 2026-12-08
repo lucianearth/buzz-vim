@@ -40,6 +40,9 @@ targets:
         NSCameraUsageDescription: Scan the pairing code Buzz Desktop shows, to log in.
         NSFaceIDUsageDescription: Face ID unlocks a sealed secret before it shows.
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        # Crash reports (Documents/crash) show in the Files app.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
     settings:
