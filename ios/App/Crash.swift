@@ -197,7 +197,8 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
     /// One report: read off the main thread, then the summary with its JSON
     /// attached, straight over HTTP (`postCrashReport`). Not `client.send`:
     /// a refused send there is a "not sent" toast and an upload per try.
-    /// The folder goes once the relay accepts the message.
+    /// The folder goes once the relay accepts the message. One in flight
+    /// at a logout still finishes, under the login it started with.
     @MainActor
     private func send(_ dir: URL) async {
         let name = dir.lastPathComponent
@@ -217,6 +218,13 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
                                                channel: Crash.channel, report: report)
             Crash.log("report \(name) posted as \(id)")
             try? FileManager.default.removeItem(at: dir)
+            // More waiting: `post` may have found every slot busy (the
+            // client started while `postFirst` was sending) and won't look
+            // again until a reconnect.
+            if hasPending {
+                fresh = true
+                if let c = client { post(c) }
+            }
         } catch {
             if Crash.isRefusal(error) {
                 if login == who { refused = true }
@@ -229,10 +237,10 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
     }
 
     /// The relay said no (not a member, not allowed to upload): asking
-    /// again this session gets the same answer. A relay error (5xx) or no
-    /// connection may not.
+    /// again this session gets the same answer. A relay error (5xx), a
+    /// rate limit (429) or no connection may not.
     private static func isRefusal(_ error: Error) -> Bool {
-        guard case let .Failed(m)? = error as? BuzzError else { return false }
+        guard case let .Failed(m)? = error as? BuzzError, !m.contains("(429") else { return false }
         return m.contains("relay rejected") || m.contains("upload failed (401") || m.contains("upload failed (403")
     }
 

@@ -128,10 +128,13 @@ opens the topic's days, a day its note (the hooks note has its status by day, ga
 tables; any other schema shows its details as JSON). Long details, like long messages in a channel, are
 shortened; tap "shortened · show all" for the whole text in a sheet. Pull down to read #control again.
 
-After the app dies (a crash, a hang, a panic in the core, or a foreground exit), the next launch skips
-restoring the last tab and open threads, and posts a crash report (a summary plus its JSON) to
-#buzz-vim-ios-crash before the sync starts. Only a logged-in member of that channel gets one through;
-until the relay confirms it, the report waits in Files > On My iPhone > Buzz Vim > crash.
+After the app dies in the foreground (a crash, a hang, a jetsam kill), the next launch skips restoring
+the last tab and open threads. That launch, and one after a core panic or a MetricKit report, posts a crash
+report (a summary plus its JSON) to #buzz-vim-ios-crash before the sync starts. The report names no
+channel or person: the breadcrumbs log a tab as its kind and the start of its id, and quoted text in a
+panic is replaced by its length. Only a logged-in member of that channel gets one through; for anyone
+else the relay refuses it, quietly, once a session. Until the relay accepts it, the report waits in
+Files > On My iPhone > Buzz Vim > crash (the newest 10 are kept).
 
 Closed, it gets real pushes through upstream Buzz's push (`buzz-push-v1`): the phone enrolls its APNs token
 with the push gateway (`Push.gateway` in `ios/App/Push.swift`, App Attest), delegates to the relay's push
