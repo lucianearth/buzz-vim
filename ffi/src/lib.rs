@@ -231,9 +231,11 @@ pub struct Message {
     pub state: SendState,
     /// The agent's Claude model, short (`fable`), "" when untagged.
     pub model: String,
-    /// The whole text when `segments` were cut short ([`clip`]): the app
-    /// shows it on request in a view that draws only what is on screen.
-    pub full: Option<String>,
+    /// `segments` were cut short ([`clip`]): [`Client::full_text`] has
+    /// the whole text, which the app shows on request in a view that draws
+    /// only what is on screen. Not carried here: every list redraw copies
+    /// each message across, and #control's notes run to 400 KB each.
+    pub shortened: bool,
 }
 
 #[derive(uniffi::Record, Clone)]
@@ -1149,6 +1151,12 @@ impl Client {
                 e.window(&channel, Some(cursor));
             }
         }
+    }
+
+    /// A shortened message's whole text ([`Message::shortened`]), for the
+    /// "show all" view.
+    pub fn full_text(&self, channel: String, id: String) -> Option<String> {
+        self.engine.lock().unwrap().full_text(&channel, &id)
     }
 
     pub fn timeline(&self, channel: String) -> Timeline {
@@ -2693,8 +2701,9 @@ impl Engine {
         });
     }
 
-    fn view(&self, ch: &model::Channel, m: &model::Message) -> Message {
-        let me = &self.store.me;
+    /// The text a message row shows, before [`clip`]: image lines for
+    /// its media dropped, a system event named.
+    fn body(m: &model::Message) -> String {
         let body: String = m
             .content
             .lines()
@@ -2706,6 +2715,17 @@ impl Engine {
             .collect::<Vec<_>>()
             .join("\n");
         let body = if m.system { system_text(&body) } else { body };
+        body.trim_end().to_string()
+    }
+
+    fn full_text(&self, channel: &str, id: &str) -> Option<String> {
+        let m = self.store.channels.get(channel)?.messages.get(id)?;
+        Some(Self::body(m))
+    }
+
+    fn view(&self, ch: &model::Channel, m: &model::Message) -> Message {
+        let me = &self.store.me;
+        let body = Self::body(m);
         let reactions = self
             .store
             .reactions
@@ -2753,7 +2773,7 @@ impl Engine {
         } else {
             SendState::Sent
         };
-        let mut segments = segments(body.trim_end());
+        let mut segments = segments(&body);
         for seg in &mut segments {
             if let Segment::PqMessage { id, unasked, .. } = seg
                 && let Some(names) = self.store.pq_unasked_names(ch, &m.author, id)
@@ -2761,7 +2781,7 @@ impl Engine {
                 *unasked = names;
             }
         }
-        let full = clip(&mut segments).then(|| body.trim_end().to_string());
+        let shortened = clip(&mut segments);
         Message {
             id: m.id.clone(),
             author: m.author.clone(),
@@ -2803,7 +2823,7 @@ impl Engine {
                 .as_deref()
                 .filter(|_| self.is_agent(&m.author))
                 .map_or_else(String::new, |id| model::short_model(id).to_string()),
-            full,
+            shortened,
         }
     }
 }
@@ -3078,7 +3098,8 @@ mod tests {
                 .iter()
                 .any(|s| matches!(s, Segment::PqRequest { .. }))
         );
-        assert_eq!(m.full.as_deref(), Some(text.trim_end()));
+        assert!(m.shortened);
+        assert_eq!(e.full_text("c", "m").as_deref(), Some(text.trim_end()));
         // A long code line alone is cut too; a short message is untouched.
         let mut long = segments(&format!("```\n{}\n```", "y".repeat(5000)));
         assert!(clip(&mut long));

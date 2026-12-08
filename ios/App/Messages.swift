@@ -15,10 +15,14 @@ struct ChannelView: View {
         let tl = client.timeline(channel: channel)
         ScrollViewReader { proxy in
             ScrollView {
-                // Not lazy: a LazyVStack guesses the height of rows it hasn't
-                // drawn, and bottom-anchored that guess showed as a screen of
-                // empty space under the last message until the rows measured.
-                VStack(alignment: .leading, spacing: 22) {
+                // Lazy: a plain VStack drew every row, off screen too, and
+                // #control took 2.9 GB in the simulator (build 48 died at
+                // launch). A LazyVStack guesses the height of rows it hasn't
+                // drawn: in October that guess showed as empty space under
+                // the last message after a send or the keyboard. The bottom
+                // anchor for size changes below came in with the VStack and
+                // is meant to hold the bottom while guesses are corrected.
+                LazyVStack(alignment: .leading, spacing: 22) {
                     Color.clear.frame(height: 0).id("top")
                     if tl.hasMore {
                         ProgressView()
@@ -316,7 +320,7 @@ struct MessageRow: View, Equatable {
                 }
                 // Rust cut a long message short (ffi `clip`): drawn whole,
                 // one tab of them took gigabytes.
-                if m.full != nil {
+                if m.shortened {
                     Text("shortened · show all")
                         .font(.small)
                         .foregroundStyle(theme.accent)
@@ -367,7 +371,8 @@ struct MessageRow: View, Equatable {
                 ImagePager(client: client, viewer: v)
             }
             .sheet(isPresented: $showFull) {
-                FullText(text: m.full ?? "")
+                // Fetched as the sheet opens: the list doesn't carry it.
+                FullText(text: client.fullText(channel: channel, id: m.id) ?? "")
                     .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
                     .modifier(Themed())

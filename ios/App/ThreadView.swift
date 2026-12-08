@@ -29,8 +29,8 @@ struct ThreadView: View {
             GeometryReader { geo in
             ScrollViewReader { proxy in
                 ScrollView {
-                    // Not lazy, for the same reason as the channel view.
-                    VStack(alignment: .leading, spacing: 22) {
+                    // Lazy, as the channel view: a thread can be as long.
+                    LazyVStack(alignment: .leading, spacing: 22) {
                         ForEach(tl.messages, id: \.id) { m in
                             MessageRow(client: client, channel: route.channel, root: route.root, message: m,
                                        showReplies: false,
