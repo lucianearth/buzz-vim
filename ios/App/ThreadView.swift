@@ -18,8 +18,8 @@ struct ThreadView: View {
     /// Put on its last row once (onAppear runs again as a pager page
     /// comes back into range).
     @State private var opened = false
-    /// Where the bell key's reply is put: ScrollViewReader's scrollTo
-    /// left the thread on its root.
+    /// Row-id scroll position (see RowJump): every jump, StayDown and the
+    /// heal go through it, and the bell key's reply lands here too.
     @State private var position = ScrollPosition(idType: String.self)
     @State private var edges = Edges()
     @State private var fling = Fling()
