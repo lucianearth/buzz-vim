@@ -64,14 +64,19 @@ final class Model {
         Push.shared.retryStop()
         if let secret = Keychain.read() {
             let relay = UserDefaults.standard.string(forKey: "relay") ?? Model.defaultRelay
-            try? start(relay: relay, secret: secret)
+            do { try start(relay: relay, secret: secret) } catch { NSLog("buzz-vim: saved login failed: %@", "\(error)") }
         } else if let secret = ProcessInfo.processInfo.environment["BUZZ_VIM_NSEC"], !secret.isEmpty {
-            // Simulator runs log in from the environment (SIMCTL_CHILD_BUZZ_VIM_*);
-            // an agent's key also needs its NIP-OA tag.
+            // Simulator runs log in from the environment (SIMCTL_CHILD_BUZZ_VIM_*),
+            // on every launch: it isn't saved. An agent's key also needs its NIP-OA tag.
             let env = ProcessInfo.processInfo.environment
-            try? start(relay: env["BUZZ_VIM_RELAY"] ?? Model.defaultRelay, secret: secret,
-                       authTag: env["BUZZ_VIM_AUTH_TAG"])
+            do {
+                try start(relay: env["BUZZ_VIM_RELAY"] ?? Model.defaultRelay, secret: secret,
+                          authTag: env["BUZZ_VIM_AUTH_TAG"])
+            } catch {
+                NSLog("buzz-vim: BUZZ_VIM_NSEC login failed: %@", "\(error)")
+            }
         }
+        if client == nil { Crash.shared.notLoggedIn() }
         #if DEBUG
         // Simulator check of crash reporting only: a Rust panic 5 s in.
         if ProcessInfo.processInfo.environment["BUZZ_VIM_FORCE_PANIC"] == "1" {

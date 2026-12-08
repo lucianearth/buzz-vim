@@ -593,7 +593,8 @@ struct Engine {
     archived: HashSet<String>,
     /// Our sends the relay hasn't confirmed: id -> event.
     sending: HashMap<String, Event>,
-    failed: HashMap<String, Event>,
+    /// Sends the relay refused or that didn't get through: id -> (event, why).
+    failed: HashMap<String, (Event, String)>,
     notices: Vec<String>,
     checklists: Checklists,
     /// The owner's saved channel modes (kind 30078 `buzz-mode:`).
@@ -1107,6 +1108,13 @@ impl Client {
         e.sending.keys().chain(e.failed.keys()).cloned().collect()
     }
 
+    /// Why a send of ours failed (the relay's refusal or the network
+    /// error); None while it is still sending, or once confirmed.
+    pub fn send_failed(&self, id: String) -> Option<String> {
+        let e = self.engine.lock().unwrap();
+        e.failed.get(&id).map(|(_, why)| why.clone())
+    }
+
     pub fn load_older(&self, channel: String) {
         let mut e = self.engine.lock().unwrap();
         if let Some(Some(cursor)) = e.cursors.get(&channel).cloned() {
@@ -1293,7 +1301,7 @@ impl Client {
     /// Send a failed message's event again, unchanged.
     pub fn retry(&self, id: String) {
         let mut e = self.engine.lock().unwrap();
-        if let Some(ev) = e.failed.remove(&id) {
+        if let Some((ev, _)) = e.failed.remove(&id) {
             let channel = model::tag(&ev, "h").unwrap_or_default().to_string();
             e.publish_message(ev, channel, vec![]);
         }
@@ -1302,7 +1310,7 @@ impl Client {
     /// Drop a failed message and hand its text back for the compose box.
     pub fn discard(&self, id: String) -> Option<String> {
         let mut e = self.engine.lock().unwrap();
-        let ev = e.failed.remove(&id)?;
+        let (ev, _) = e.failed.remove(&id)?;
         e.store.remove_message(&id);
         Some(ev.content.clone())
     }
@@ -2224,7 +2232,7 @@ impl Engine {
                     if e.to_string().starts_with("relay rejected") {
                         self.notices.push(format!("not sent: {e}"));
                     }
-                    self.failed.insert(id, ev);
+                    self.failed.insert(id, (ev, e.to_string()));
                 }
             }
         }
@@ -3027,6 +3035,39 @@ mod tests {
             control: Board::new(ctl::DEFAULT_CHANNEL),
             control_open: false,
         }
+    }
+
+    /// A refused send keeps the relay's reason until it is retried or
+    /// discarded, so the crash reporter can log why a report didn't post.
+    #[test]
+    fn failed_send_keeps_why_until_retry_or_discard() {
+        let mut e = engine();
+        let ev = e
+            .relay
+            .sign(nostr::EventBuilder::text_note("report"))
+            .unwrap();
+        let id = ev.id.to_hex();
+        e.sending.insert(id.clone(), ev);
+        let c = Client {
+            engine: Arc::new(Mutex::new(e)),
+            stop: Arc::new(tokio::sync::Notify::new()),
+        };
+        assert_eq!(c.send_failed(id.clone()), None, "still sending");
+        assert_eq!(c.unconfirmed(), vec![id.clone()]);
+        c.engine.lock().unwrap().handle(Msg::Sent {
+            id: id.clone(),
+            result: Err(anyhow::anyhow!(
+                "relay rejected: restricted: relay_membership_required"
+            )),
+        });
+        assert_eq!(
+            c.send_failed(id.clone()).as_deref(),
+            Some("relay rejected: restricted: relay_membership_required")
+        );
+        assert_eq!(c.unconfirmed(), vec![id.clone()], "failed is unconfirmed");
+        assert_eq!(c.discard(id.clone()).as_deref(), Some("report"));
+        assert_eq!(c.send_failed(id.clone()), None);
+        assert!(c.unconfirmed().is_empty());
     }
 
     /// The phone's mode picker takes the core's paths: a saved pick shows

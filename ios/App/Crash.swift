@@ -51,38 +51,84 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
         for name in marks + ["crumbs"] {
             try? fm.moveItem(at: live.appendingPathComponent(name), to: dir.appendingPathComponent(name))
         }
+        Crash.log("last run died; report \(dir.lastPathComponent) queued")
     }
 
     /// #buzz-vim-ios-crash. A logged-in member's send lands there; anyone
-    /// else's fails and the report stays for the next launch.
+    /// else's fails, is logged, and the report stays for a later try.
     static let channel = "19701ec5-606d-46b9-a4e5-60605054c42a"
     /// Reports sent and not yet confirmed: message id -> folder, and the
     /// client that sent them (a new login's client doesn't know those ids).
     private var sending: [String: URL] = [:]
     private weak var sender: Client?
-    /// Folders tried this run: one try per launch.
-    private var tried: Set<String> = []
-    /// Something new may be pending (launch, a MetricKit payload).
+    /// Folders uploading or sent and unconfirmed: not picked again.
+    private var busy: Set<String> = []
+    /// Tries per folder this launch: a report the relay keeps refusing
+    /// stops after 3 and waits for the next launch.
+    private var tries: [String: Int] = [:]
+    /// Something to try now: launch, a MetricKit payload, a reconnect, or
+    /// 30 s after a failure.
     private var fresh = true
+    private var lastConn: Conn?
+
+    /// Console line for macbot and Xcode (`simctl launch --console-pty`,
+    /// `log stream`): why a report did or didn't post. Never the key.
+    static func log(_ text: String) {
+        NSLog("buzz-vim crash: %@", text)
+    }
+
+    private var pendingNames: [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: pending.path)) ?? []).sorted()
+    }
+
+    /// From Model.init when nothing logged in: the reports wait on disk.
+    func notLoggedIn() {
+        let n = pendingNames.count
+        if n > 0 {
+            Crash.log("\(n) report(s) pending but not logged in (no saved login, no BUZZ_VIM_NSEC): nothing posts this launch")
+        }
+    }
 
     /// From Model.bump, on the main thread. Online, post each pending
-    /// report (summary + its JSON attached); its folder goes once the relay
-    /// confirms the message. A failed send leaves it for the next launch.
+    /// report (summary + its JSON attached); its folder goes only once the
+    /// relay confirms the message. A failed upload or send is logged and
+    /// tried again on the next reconnect or 30 s later, at most 3 times a
+    /// launch; the folder stays until then.
     func post(_ client: Client) {
         if sender !== client {
             sending = [:]
+            busy = []
             sender = client
+            fresh = true
+            lastConn = nil
+        }
+        let conn = client.conn()
+        if conn != lastConn {
+            if conn == .online, lastConn != nil { fresh = true }
+            if !pendingNames.isEmpty || !sending.isEmpty {
+                Crash.log("relay \(conn), \(pendingNames.count) report(s) pending, \(sending.count) sent unconfirmed")
+            }
+            lastConn = conn
         }
         if !sending.isEmpty {
             let open = Set(client.unconfirmed())
-            for (id, dir) in sending where !open.contains(id) {
-                try? FileManager.default.removeItem(at: dir)
-                sending[id] = nil
+            for (id, dir) in sending {
+                if let why = client.sendFailed(id: id) {
+                    Crash.log("report \(dir.lastPathComponent) not sent: \(why); kept on disk")
+                    _ = client.discard(id: id)
+                    retryLater(dir)
+                    sending[id] = nil
+                } else if !open.contains(id) {
+                    Crash.log("report \(dir.lastPathComponent) posted as \(id)")
+                    try? FileManager.default.removeItem(at: dir)
+                    busy.remove(dir.lastPathComponent)
+                    sending[id] = nil
+                }
             }
         }
-        guard fresh, client.conn() == .online else { return }
+        guard fresh, conn == .online else { return }
         fresh = false
-        // Newest first, 3 a launch, 10 kept: a crash loop that never got
+        // Newest first, 3 at a time, 10 kept: a crash loop that never got
         // online leaves a folder per launch, and posting them all at once
         // is more memory on a phone that may be near its limit.
         let fm = FileManager.default
@@ -91,24 +137,46 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
         }
         let all = ((try? fm.contentsOfDirectory(at: pending, includingPropertiesForKeys: [.creationDateKey])) ?? [])
             .sorted { made($0) > made($1) }
-        for old in all.dropFirst(10) where !sending.values.contains(old) { try? fm.removeItem(at: old) }
-        let next = all.prefix(10).filter { !tried.contains($0.lastPathComponent) }.prefix(3)
+        for old in all.dropFirst(10) where !busy.contains(old.lastPathComponent) {
+            Crash.log("report \(old.lastPathComponent) dropped: more than 10 pending")
+            try? fm.removeItem(at: old)
+        }
+        let next = all.prefix(10)
+            .filter { !busy.contains($0.lastPathComponent) && tries[$0.lastPathComponent, default: 0] < 3 }
+            .prefix(3 - min(3, busy.count))
         for dir in next {
-            tried.insert(dir.lastPathComponent)
+            let name = dir.lastPathComponent
             guard let report = crashReport(dir: dir.path) else {
-                try? FileManager.default.removeItem(at: dir)
+                Crash.log("report \(name) has nothing worth posting; removed")
+                try? fm.removeItem(at: dir)
                 continue
             }
+            busy.insert(name)
+            tries[name, default: 0] += 1
+            Crash.log("posting report \(name), try \(tries[name]!)")
             Task { @MainActor in
                 do {
                     let file = try await client.upload(bytes: Data(report.json.utf8), mime: "application/json")
                     let id = try client.send(channel: Crash.channel, root: nil, text: report.summary,
                                              attachments: [file], to: [])
+                    guard self.sender === client else { return }
                     self.sending[id] = dir
                 } catch {
-                    NSLog("crash report not sent: \(error)")
+                    Crash.log("report \(name) not sent: \(error); kept on disk")
+                    guard self.sender === client else { return }
+                    self.retryLater(dir)
                 }
             }
+        }
+    }
+
+    /// A failed try: free the folder and look again in 30 s (a reconnect
+    /// looks sooner).
+    private func retryLater(_ dir: URL) {
+        busy.remove(dir.lastPathComponent)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
+            self.fresh = true
+            if let c = self.sender { self.post(c) }
         }
     }
 
