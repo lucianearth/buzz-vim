@@ -40,7 +40,8 @@ struct ThreadView: View {
                             MessageRow(client: client, channel: route.channel, root: route.root, message: m,
                                        showReplies: false,
                                        latest: m.id == tl.latest,
-                                       showFull: { full = FullOf(id: $0) }, showImages: { viewer = $0 })
+                                       showFull: { full = FullOf(client, channel: route.channel, id: $0) },
+                                       showImages: { viewer = $0 })
                                 .equatable()
                                 .contentShape(Rectangle())
                                 .onTapGesture(count: 2) { client.thumbsUp(target: m.id) }
@@ -104,12 +105,7 @@ struct ThreadView: View {
                 .onChange(of: tl.messages.last?.id) { old, _ in
                     // Opened on a reply by the bell key: stay on it.
                     guard route.focus == nil else { return }
-                    if old != nil, edges.bottom, let id = RowJump.last(tl) {
-                        fling.jumps += 1
-                        withAnimation(.easeOut(duration: 0.2)) { position.scrollTo(id: id, anchor: .bottom) }
-                    } else {
-                        jump(RowJump.last(tl), .bottom)
-                    }
+                    RowJump.follow(tl, old: old, atBottom: edges.bottom, position: $position, fling: fling)
                 }
                 // Not opened by the bell: the last row, by id (the first
                 // offset is a guess).
@@ -128,7 +124,7 @@ struct ThreadView: View {
         .safeAreaInset(edge: .bottom) {
             ComposeBar(client: client, channel: route.channel, root: route.root, hint: "reply…")
         }
-        .modifier(Covers(client: client, channel: route.channel, full: $full, viewer: $viewer))
+        .modifier(Covers(client: client, full: $full, viewer: $viewer))
         // Open (load, mark read) only while its tab is on screen.
         .onChange(of: active, initial: true) { was, now in
             if now {
@@ -156,12 +152,7 @@ struct ThreadView: View {
         let i = tl.messages.firstIndex { $0.id == f } ?? -1
         Logger(subsystem: "com.lucianhymer.buzzvim", category: "bell")
             .info("thread \(route.root, privacy: .public): reply \(f, privacy: .public) at \(i) of \(tl.messages.count)")
-        for delay in [0.05, 0.35, 0.7] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                if fling.busy { return }
-                jump(f, .top, again: false)
-            }
-        }
+        RowJump.land(f, after: [0.05, 0.35, 0.7], position: $position, fling: fling)
     }
 }
 
