@@ -57,15 +57,28 @@ struct ThreadView: View {
                 }
                 // Opened on a reply by the bell key: hold the top, so a
                 // keyboard the user brings up doesn't push the reply off screen.
-                .defaultScrollAnchor(route.focus == nil ? .bottom : .top)
-                .defaultScrollAnchor(route.focus == nil ? .bottom : .top, for: .sizeChanges)
-                .scrollPosition($position, anchor: .top)
+                // Not for size changes, as in the channel view: the content
+                // height is a guess until the rows are measured. The row at
+                // the anchor holds the place, StayDown the bottom.
+                .defaultScrollAnchor(route.focus == nil ? .bottom : .top, for: .initialOffset)
+                .scrollPosition($position, anchor: route.focus == nil ? .bottom : .top)
                 .scrollDismissesKeyboard(.interactively)
                 .onScrollGeometryChange(for: Edges.self, of: Edges.init) { _, now in edges = now }
+                .modifier(StayDown(name: "thread \(route.root)", fling: fling, on: route.focus == nil) {
+                    proxy.scrollTo("end", anchor: .bottom)
+                })
                 .overlay(alignment: .bottomTrailing) {
                     EdgeButtons(edges: edges) { top in
                         fling.stop()
-                        withAnimation(.easeOut(duration: 0.25)) { position.scrollTo(edge: top ? .top : .bottom) }
+                        // Down by id, not by edge: the bottom edge is where
+                        // the guessed content height ends.
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            if top {
+                                position.scrollTo(edge: .top)
+                            } else {
+                                proxy.scrollTo("end", anchor: .bottom)
+                            }
+                        }
                     }
                 }
                 .overlay(alignment: .bottomLeading) {

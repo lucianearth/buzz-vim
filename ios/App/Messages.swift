@@ -1,3 +1,4 @@
+import OSLog
 import SwiftUI
 import UIKit
 
@@ -11,6 +12,8 @@ struct ChannelView: View {
     @State private var fling = Fling()
     @State private var full: FullOf?
     @State private var viewer: Viewer?
+    /// The row at the bottom of the screen, kept there as rows are measured.
+    @State private var position = ScrollPosition(idType: String.self)
 
     var body: some View {
         let _ = model.version
@@ -20,10 +23,8 @@ struct ChannelView: View {
                 // Lazy: a plain VStack drew every row, off screen too, and
                 // #control took 2.9 GB in the simulator (build 48 died at
                 // launch). A LazyVStack guesses the height of rows it hasn't
-                // drawn: in October that guess showed as empty space under
-                // the last message after a send or the keyboard. The bottom
-                // anchor for size changes below came in with the VStack and
-                // is meant to hold the bottom while guesses are corrected.
+                // drawn, so its content height is a guess too: see the
+                // anchors below for how the list is held without trusting it.
                 LazyVStack(alignment: .leading, spacing: 22) {
                     Color.clear.frame(height: 0).id("top")
                     if tl.hasMore {
@@ -53,14 +54,26 @@ struct ChannelView: View {
                     }
                     Color.clear.frame(height: 1).id("end")
                 }
+                .scrollTargetLayout()
                 .padding(.horizontal, 22)
                 .padding(.top, 6)
                 .background(FlingStop(fling: fling))
             }
-            .defaultScrollAnchor(.bottom)
-            .defaultScrollAnchor(.bottom, for: .sizeChanges)
+            // Opens at the bottom; a short channel sits at the bottom.
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(.bottom, for: .alignment)
+            // Not .bottom for size changes (the plain defaultScrollAnchor
+            // sets that too): it pins the offset to the bottom of a content
+            // height that is a guess until every row is measured. On
+            // #control, with its tall rows, the guess is off by screens, so
+            // after a reply and a tab change the list sat on rows that
+            // weren't drawn, and each row measured moved it again, even
+            // after ↑. The row at the bottom of the screen holds the place
+            // instead, and the box changing height is handled by StayDown.
+            .scrollPosition($position, anchor: .bottom)
             .scrollDismissesKeyboard(.interactively)
             .onScrollGeometryChange(for: Edges.self, of: Edges.init) { _, now in edges = now }
+            .modifier(StayDown(name: channel, fling: fling) { proxy.scrollTo("end", anchor: .bottom) })
             .onChange(of: tl.messages.last?.id) { _, _ in
                 withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) }
             }
@@ -121,6 +134,45 @@ struct Edges: Equatable {
         bottom = g.visibleRect.maxY >= g.contentSize.height - 80
     }
 }
+
+/// At the bottom when the list's box changed height (the keyboard, the
+/// compose box growing, the pager), stay at the bottom: `down` scrolls to
+/// the last row by its id, which draws it, rather than to a guessed offset.
+/// Only for a change of the box: a row measured as you scroll up changes
+/// the content and must not pull you back down. Not while a finger is on
+/// the list either (dragging the keyboard down shrinks the box under it).
+struct StayDown: ViewModifier {
+    let name: String
+    let fling: Fling
+    var on = true
+    let down: () -> Void
+
+    private struct Box: Equatable {
+        var bottom: Bool
+        var height: CGFloat
+        /// Scrolled past the content: nothing on screen to draw.
+        var past: Bool
+
+        init(_ g: ScrollGeometry) {
+            bottom = Edges(g).bottom
+            height = g.containerSize.height - g.contentInsets.top - g.contentInsets.bottom
+            past = g.visibleRect.minY > g.contentSize.height || g.visibleRect.maxY < 0
+        }
+    }
+
+    func body(content: Content) -> some View {
+        content.onScrollGeometryChange(for: Box.self, of: Box.init) { old, now in
+            if now.past != old.past {
+                scrollLog.info("\(name, privacy: .public): past the content \(now.past)")
+            }
+            guard on, old.bottom, old.height != now.height, fling.view?.isTracking != true else { return }
+            scrollLog.debug("\(name, privacy: .public): box \(Double(old.height)) -> \(Double(now.height)), staying down")
+            down()
+        }
+    }
+}
+
+let scrollLog = Logger(subsystem: "com.lucianhymer.buzzvim", category: "scroll")
 
 /// Round ↑ and ↓ at the side of a list, each while you are away from that
 /// end. The status-bar tap can't do it: there is a list per tab.
