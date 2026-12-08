@@ -15,6 +15,9 @@ struct ThreadView: View {
     @Environment(Model.self) private var model
     @Environment(\.theme) private var theme
     @State private var landed = false
+    /// Put on its last row once (onAppear runs again as a pager page
+    /// comes back into range).
+    @State private var opened = false
     /// Where the bell key's reply is put: ScrollViewReader's scrollTo
     /// left the thread on its root.
     @State private var position = ScrollPosition(idType: String.self)
@@ -29,9 +32,9 @@ struct ThreadView: View {
         VStack(spacing: 0) {
             ThreadBar(channel: channelName, root: tl.messages.first { $0.id == route.root }, back: back)
             GeometryReader { geo in
-            ScrollViewReader { proxy in
                 ScrollView {
                     // Lazy, as the channel view: a thread can be as long.
+                    // Scrolled by row ids only, as there (see RowJump).
                     LazyVStack(alignment: .leading, spacing: 22) {
                         ForEach(tl.messages, id: \.id) { m in
                             MessageRow(client: client, channel: route.channel, root: route.root, message: m,
@@ -45,8 +48,8 @@ struct ThreadView: View {
                         }
                         if !tl.working.isEmpty {
                             Working(names: tl.working)
+                                .id(RowJump.working)
                         }
-                        Color.clear.frame(height: 1).id("end")
                     }
                     .scrollTargetLayout()
                     .padding(.horizontal, 22)
@@ -64,21 +67,17 @@ struct ThreadView: View {
                 .scrollPosition($position, anchor: route.focus == nil ? .bottom : .top)
                 .scrollDismissesKeyboard(.interactively)
                 .onScrollGeometryChange(for: Edges.self, of: Edges.init) { _, now in edges = now }
-                .modifier(StayDown(name: "thread \(route.root)", fling: fling, on: route.focus == nil) {
-                    proxy.scrollTo("end", anchor: .bottom)
+                .modifier(StayDown(name: "thread \(route.root)", fling: fling, on: route.focus == nil,
+                                   rows: !tl.messages.isEmpty) {
+                    jump(RowJump.last(tl), .bottom)
+                } heal: { top in
+                    jump(top ? tl.messages.first?.id : RowJump.last(tl), top ? .top : .bottom)
                 })
                 .overlay(alignment: .bottomTrailing) {
                     EdgeButtons(edges: edges) { top in
-                        fling.stop()
-                        // Down by id, not by edge: the bottom edge is where
-                        // the guessed content height ends.
-                        withAnimation(.easeOut(duration: 0.25)) {
-                            if top {
-                                position.scrollTo(edge: .top)
-                            } else {
-                                proxy.scrollTo("end", anchor: .bottom)
-                            }
-                        }
+                        // By id, not by edge: the edges are where the
+                        // guessed content height ends.
+                        jump(top ? tl.messages.first?.id : RowJump.last(tl), top ? .top : .bottom)
                     }
                 }
                 .overlay(alignment: .bottomLeading) {
@@ -97,16 +96,26 @@ struct ThreadView: View {
                     }
                 }
                 .overlay(alignment: .bottom) { JumpChip() }
-                .onChange(of: tl.messages.last?.id) { _, _ in
+                .onChange(of: tl.messages.last?.id) { old, _ in
                     // Opened on a reply by the bell key: stay on it.
                     guard route.focus == nil else { return }
-                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) }
+                    if old != nil, edges.bottom, let id = RowJump.last(tl) {
+                        withAnimation(.easeOut(duration: 0.2)) { position.scrollTo(id: id, anchor: .bottom) }
+                    } else {
+                        jump(RowJump.last(tl), .bottom)
+                    }
+                }
+                // Not opened by the bell: the last row, by id (the first
+                // offset is a guess).
+                .onAppear {
+                    guard !opened, route.focus == nil else { return }
+                    opened = true
+                    jump(RowJump.last(tl), .bottom, again: false)
                 }
                 // The bell key: the first new reply at the top, once it has
                 // loaded, and again after the push settles.
                 .onAppear { land(tl) }
                 .onChange(of: tl.messages.count) { _, _ in land(tl) }
-            }
             }
         }
         .background(theme.canvas)
@@ -130,6 +139,11 @@ struct ThreadView: View {
         }
     }
 
+    private func jump(_ id: String?, _ anchor: UnitPoint, again: Bool = true) {
+        guard let id else { return }
+        RowJump.to(id, anchor: anchor, position: $position, fling: fling, again: again)
+    }
+
     private func land(_ tl: Timeline) {
         guard !landed, let f = route.focus, tl.messages.contains(where: { $0.id == f }) else { return }
         landed = true
@@ -137,7 +151,10 @@ struct ThreadView: View {
         Logger(subsystem: "com.lucianhymer.buzzvim", category: "bell")
             .info("thread \(route.root, privacy: .public): reply \(f, privacy: .public) at \(i) of \(tl.messages.count)")
         for delay in [0.05, 0.35, 0.7] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { position.scrollTo(id: f, anchor: .top) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                if fling.busy { return }
+                RowJump.now { position.scrollTo(id: f, anchor: .top) }
+            }
         }
     }
 }
