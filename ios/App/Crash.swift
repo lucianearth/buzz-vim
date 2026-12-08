@@ -82,8 +82,18 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
         }
         guard fresh, client.conn() == .online else { return }
         fresh = false
-        let dirs = (try? FileManager.default.contentsOfDirectory(at: pending, includingPropertiesForKeys: nil)) ?? []
-        for dir in dirs where !tried.contains(dir.lastPathComponent) {
+        // Newest first, 3 a launch, 10 kept: a crash loop that never got
+        // online leaves a folder per launch, and posting them all at once
+        // is more memory on a phone that may be near its limit.
+        let fm = FileManager.default
+        let made = { (u: URL) -> Date in
+            (try? u.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+        }
+        let all = ((try? fm.contentsOfDirectory(at: pending, includingPropertiesForKeys: [.creationDateKey])) ?? [])
+            .sorted { made($0) > made($1) }
+        for old in all.dropFirst(10) where !sending.values.contains(old) { try? fm.removeItem(at: old) }
+        let next = all.prefix(10).filter { !tried.contains($0.lastPathComponent) }.prefix(3)
+        for dir in next {
             tried.insert(dir.lastPathComponent)
             guard let report = crashReport(dir: dir.path) else {
                 try? FileManager.default.removeItem(at: dir)

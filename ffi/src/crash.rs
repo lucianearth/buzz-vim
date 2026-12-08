@@ -11,6 +11,9 @@ use serde_json::{Map, Value};
 
 /// Panic messages can quote the string being sliced; keep only the start.
 const MAX_MESSAGE: usize = 300;
+/// A report file bigger than this is left out (a file dropped into the
+/// folder from the Files app), so reading a report can't use up memory.
+const MAX_FILE: u64 = 1024 * 1024;
 
 /// Append each panic to `path`, then run the default hook as before.
 #[uniffi::export]
@@ -75,7 +78,16 @@ pub fn crash_report(dir: String) -> Option<CrashReport> {
     names.sort();
     let mut files = Map::new();
     for name in names {
-        let Ok(text) = std::fs::read_to_string(std::path::Path::new(&dir).join(&name)) else {
+        let path = std::path::Path::new(&dir).join(&name);
+        match std::fs::metadata(&path) {
+            Ok(m) if m.len() > MAX_FILE => {
+                files.insert(name, Value::String(format!("left out: {} bytes", m.len())));
+                continue;
+            }
+            Ok(_) => {}
+            Err(_) => continue,
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
         let value = match name.ends_with(".json") {
@@ -111,8 +123,9 @@ pub fn crash_report(dir: String) -> Option<CrashReport> {
         summary.push_str(&format!("- {l}\n"));
     }
     summary.push_str("Full JSON attached.");
+    // A DM tab's label is `@name`: posted as is, it would mention them.
     Some(CrashReport {
-        summary,
+        summary: summary.replace('@', "\u{FF20}"),
         json: serde_json::to_string_pretty(&Value::Object(files)).unwrap_or_default(),
     })
 }
@@ -214,6 +227,26 @@ mod tests {
         let v: Value = serde_json::from_str(&r.json).unwrap();
         assert_eq!(v["panic.txt"], "T thread main: boom at ffi/src/lib.rs:9\n");
         assert!(v["crumbs"].as_str().unwrap().contains("t0 "));
+    }
+
+    #[test]
+    fn report_mentions_nobody_and_skips_huge_files() {
+        let big = "y".repeat(MAX_FILE as usize + 1);
+        let dir = folder(&[
+            ("running", "build 1, foreground since T"),
+            ("crumbs", "t0 foot=900 avail=10 tab=@alice tick"),
+            ("movie.mov", &big),
+        ]);
+        let r = crash_report(dir.clone()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!r.summary.contains('@'), "{}", r.summary);
+        assert!(
+            r.summary.contains("tab=\u{FF20}alice tick"),
+            "{}",
+            r.summary
+        );
+        let v: Value = serde_json::from_str(&r.json).unwrap();
+        assert_eq!(v["movie.mov"], format!("left out: {} bytes", MAX_FILE + 1));
     }
 
     #[test]
