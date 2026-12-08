@@ -49,7 +49,8 @@ struct ChannelView: View {
                 ForEach(tl.messages, id: \.id) { m in
                     MessageRow(client: client, channel: channel, message: m, showReplies: true,
                                latest: m.id == tl.latest,
-                               showFull: { full = FullOf(id: $0) }, showImages: { viewer = $0 })
+                               showFull: { full = FullOf(client, channel: channel, id: $0) },
+                               showImages: { viewer = $0 })
                         .equatable()
                         .contentShape(Rectangle())
                         .onTapGesture(count: 2) { client.thumbsUp(target: m.id) }
@@ -94,14 +95,7 @@ struct ChannelView: View {
             jump(RowJump.last(tl), .bottom, again: false)
         }
         .onChange(of: tl.messages.last?.id) { old, _ in
-            // At the bottom, the new row slides in: a short way, over
-            // drawn rows. From further up, or the first rows loading, a jump.
-            if old != nil, edges.bottom, let id = RowJump.last(tl) {
-                fling.jumps += 1
-                withAnimation(.easeOut(duration: 0.2)) { position.scrollTo(id: id, anchor: .bottom) }
-            } else {
-                jump(RowJump.last(tl), .bottom)
-            }
+            RowJump.follow(tl, old: old, atBottom: edges.bottom, position: $position, fling: fling)
         }
         // Older messages came in above while you were up there: keep
         // the row that was on top, instead of landing on the oldest one
@@ -125,7 +119,7 @@ struct ChannelView: View {
         .safeAreaInset(edge: .bottom) {
             ComposeBar(client: client, channel: channel, root: nil, hint: "write…")
         }
-        .modifier(Covers(client: client, channel: channel, full: $full, viewer: $viewer))
+        .modifier(Covers(client: client, full: $full, viewer: $viewer))
     }
 
     private func jump(_ id: String?, _ anchor: UnitPoint, again: Bool = true) {
@@ -136,17 +130,8 @@ struct ChannelView: View {
     private func scrollToTarget() {
         guard let t = model.scrollTarget, t.channel == channel else { return }
         model.scrollTarget = nil
-        // After a tab swipe settles, and again: the first jump lands on
-        // guessed heights. By id, without an animation: an animated jump
-        // over rows not drawn yet ends on a guessed offset.
-        // Each one cancels re-scrolls still pending from an earlier jump
-        // (to the last row, as the channel's first rows load).
-        for delay in [0.3, 0.6, 0.9] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                if fling.busy { return }
-                jump(t.id, .top, again: false)
-            }
-        }
+        // After a tab swipe settles, and again.
+        RowJump.land(t.id, after: [0.3, 0.6, 0.9], position: $position, fling: fling)
     }
 }
 
@@ -191,6 +176,34 @@ enum RowJump {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 if fling.busy || fling.jumps != n { return }
                 now { position.wrappedValue.scrollTo(id: id, anchor: anchor) }
+            }
+        }
+    }
+
+    /// A new last row (`old` the last before). At the bottom, it slides
+    /// in: a short way, over drawn rows. From further up, or the first
+    /// rows loading, a jump.
+    static func follow(_ tl: Timeline, old: String?, atBottom: Bool, position: Binding<ScrollPosition>,
+                       fling: Fling) {
+        guard let id = last(tl) else { return }
+        if old != nil, atBottom {
+            fling.jumps += 1
+            withAnimation(.easeOut(duration: 0.2)) { position.wrappedValue.scrollTo(id: id, anchor: .bottom) }
+        } else {
+            to(id, anchor: .bottom, position: position, fling: fling)
+        }
+    }
+
+    /// The bell key's message at the top, once after each delay: the first
+    /// jump lands on guessed heights. By id, without an animation: an
+    /// animated jump over rows not drawn yet ends on a guessed offset.
+    /// Each one cancels re-scrolls still pending from an earlier jump (to
+    /// the last row, as the first rows load). Not while a finger has the list.
+    static func land(_ id: String, after delays: [Double], position: Binding<ScrollPosition>, fling: Fling) {
+        for delay in delays {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                if fling.busy { return }
+                to(id, anchor: .top, position: position, fling: fling, again: false)
             }
         }
     }
@@ -669,19 +682,24 @@ struct MessageRow: View, Equatable {
     }
 }
 
-/// A message id, for the "show all" sheet.
+/// A message, whole, for the "show all" sheet: its text fetched once, on
+/// the tap (the list doesn't carry it), not on every redraw of the sheet.
 struct FullOf: Identifiable {
     let id: String
+    let text: String
+
+    init(_ client: Client, channel: String, id: String) {
+        self.id = id
+        text = client.fullText(channel: channel, id: id) ?? ""
+    }
 }
 
 /// What a row opens, presented by its list: a shortened message whole
-/// (its text fetched as the sheet opens: the list doesn't carry it), its
-/// images full screen. Not on the row: a lazy list drops a row that
-/// scrolls away (a new message scrolls to the end under the sheet), and
-/// a presentation on a dropped row goes with it.
+/// (FullOf), its images full screen. Not on the row: a lazy list drops a
+/// row that scrolls away (a new message scrolls to the end under the
+/// sheet), and a presentation on a dropped row goes with it.
 struct Covers: ViewModifier {
     let client: Client
-    let channel: String
     @Binding var full: FullOf?
     @Binding var viewer: Viewer?
 
@@ -691,7 +709,7 @@ struct Covers: ViewModifier {
                 ImagePager(client: client, viewer: v)
             }
             .sheet(item: $full) { f in
-                FullText(text: client.fullText(channel: channel, id: f.id) ?? "")
+                FullText(text: f.text)
                     .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
                     .modifier(Themed())

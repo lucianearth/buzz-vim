@@ -147,7 +147,7 @@ struct Home: View {
         }
         .onChange(of: tabs.map(\.id)) { _, _ in settle(client.tabs()) }
         .onChange(of: selected) { _, now in
-            Crash.shared.tab = tabs.first { $0.id == now }?.label ?? now ?? ""
+            Crash.shared.tab = Crash.tag(now, dm: tabs.first { $0.id == now }?.isDm)
             Crash.shared.crumb("tab")
             client.openChannel(channel: channelPage(now))
             if fallback {
@@ -358,7 +358,7 @@ struct Home: View {
         } else if let s = selected, here(s) {
             // A restored tab never changes `selected`: name it in the crumbs
             // here (build 48's crumbs said tab= for a tab that was open).
-            let label = (tabs.first { $0.id == s }?.label ?? s) + (threads[s] == nil ? "" : " › thread")
+            let label = Crash.tag(s, dm: tabs.first { $0.id == s }?.isDm) + (threads[s] == nil ? "" : " › thread")
             if Crash.shared.tab != label {
                 Crash.shared.tab = label
                 Crash.shared.crumb("tab restored")

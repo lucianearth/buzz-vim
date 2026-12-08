@@ -14,6 +14,9 @@ import os
 final class Crash: NSObject, MXMetricManagerSubscriber {
     static let shared = Crash()
 
+    /// Under Documents, which the Files app shows (UIFileSharingEnabled in
+    /// project.yml): anything written there, the user can see and share.
+    /// Nothing secret goes in it.
     let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("crash", isDirectory: true)
     var pending: URL { root.appendingPathComponent("pending", isDirectory: true) }
@@ -23,6 +26,9 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
     func start() {
         try? FileManager.default.createDirectory(at: live, withIntermediateDirectories: true)
         collect()
+        // Here, not only once online: a crash loop that never gets online
+        // leaves a folder per launch.
+        prune()
         installPanicHook(path: live.appendingPathComponent("panic.txt").path)
         MXMetricManager.shared.add(self)
         // A swipe away in the app switcher kills it from inactive, never
@@ -39,15 +45,20 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
     private func collect() {
         let fm = FileManager.default
         let marks = ["running", "panic.txt"]
-        guard marks.contains(where: { fm.fileExists(atPath: live.appendingPathComponent($0).path) }) else { return }
+        let here = { (name: String) in fm.fileExists(atPath: self.live.appendingPathComponent(name).path) }
+        guard marks.contains(where: here) else { return }
         // After a death, don't restore the last tab (Home falls back to the
         // first): if that tab is what kills the app, this launch lives long
         // enough to post the report, and the crumbs say which tab it was.
         // Nor the threads open in tabs: a tab draws its thread over it.
-        let tab = UserDefaults.standard.string(forKey: "active")
-        UserDefaults.standard.removeObject(forKey: "active")
-        UserDefaults.standard.removeObject(forKey: "threads")
-        lines.append("\(Crash.stamp()) safe start: last run died, tab \(tab ?? "none") and threads not restored")
+        // Only after a death: a panic the FFI caught, in a run that then
+        // went to the background, keeps the tab.
+        if here("running") {
+            let tab = UserDefaults.standard.string(forKey: "active")
+            UserDefaults.standard.removeObject(forKey: "active")
+            UserDefaults.standard.removeObject(forKey: "threads")
+            lines.append("\(Crash.stamp()) safe start: last run died, tab \(tab.map { Crash.tag($0, dm: nil) } ?? "none") and threads not restored")
+        }
         let dir = pending.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         for name in marks + ["crumbs"] {
@@ -56,17 +67,26 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
         Crash.log("last run died; report \(dir.lastPathComponent) queued")
     }
 
-    /// #buzz-vim-ios-crash. A logged-in member's send lands there; anyone
-    /// else's fails, is logged, and the report stays for a later try.
+    /// #buzz-vim-ios-crash. A member's report lands there; anyone else's
+    /// is refused, and theirs wait on disk.
     static let channel = "19701ec5-606d-46b9-a4e5-60605054c42a"
-    /// Reports sent and not yet confirmed: message id -> folder, and the
-    /// client that sent them (a new login's client doesn't know those ids).
-    private var sending: [String: URL] = [:]
-    private weak var sender: Client?
-    /// Folders uploading or sent and unconfirmed: not picked again.
+
+    /// Who posts reports, and to which relay: set by Model at login.
+    private struct Login: Equatable {
+        let relay: String
+        let secret: String
+        let authTag: String?
+    }
+    private var login: Login?
+    /// The relay refused a report from this login (not a member of the
+    /// channel): nothing more is posted until another login.
+    private var refused = false
+    /// For a retry 30 s after a failure.
+    private weak var client: Client?
+    /// Folders being read or posted: not picked again.
     private var busy: Set<String> = []
-    /// Tries per folder this launch: a report the relay keeps refusing
-    /// stops after 3 and waits for the next launch.
+    /// Tries per folder this launch: one that keeps failing stops after 3
+    /// and waits for the next launch.
     private var tries: [String: Int] = [:]
     /// Something to try now: launch, a MetricKit payload, a reconnect, or
     /// 30 s after a failure.
@@ -79,49 +99,64 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
         NSLog("buzz-vim crash: %@", text)
     }
 
+    /// Report folders, newest first.
+    private func newest() -> [URL] {
+        let made = { (u: URL) -> Date in
+            (try? u.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+        }
+        return ((try? FileManager.default.contentsOfDirectory(at: pending, includingPropertiesForKeys: [.creationDateKey])) ?? [])
+            .sorted { made($0) > made($1) }
+    }
+
     private var pendingNames: [String] {
         ((try? FileManager.default.contentsOfDirectory(atPath: pending.path)) ?? []).sorted()
     }
 
-    /// Folders `postFirst` has in hand: `post` leaves them alone.
-    private var early: Set<String> = []
-
     var hasPending: Bool { !pendingNames.isEmpty }
 
-    /// At launch, before the client starts (Model.launch): post the newest
-    /// 3 reports straight over HTTP, one at a time, and remove each folder
-    /// once the relay accepts its message. What fails stays for `post`.
+    /// 10 kept, the newest.
+    private func prune() {
+        for old in newest().dropFirst(10) where !busy.contains(old.lastPathComponent) {
+            Crash.log("report \(old.lastPathComponent) dropped: more than 10 pending")
+            try? FileManager.default.removeItem(at: old)
+        }
+    }
+
+    /// Up to `n` folders to post now, newest first: 3 at a time, as posting
+    /// them all at once is more memory on a phone that may be near its limit.
+    private func next(_ n: Int) -> [URL] {
+        Array(newest().prefix(10)
+            .filter { !busy.contains($0.lastPathComponent) && tries[$0.lastPathComponent, default: 0] < 3 }
+            .prefix(n))
+    }
+
+    /// Model.start (and `postFirst`): this login posts the reports. A new
+    /// login may be a member, so a refusal is forgotten.
+    func signIn(relay: String, secret: String, authTag: String?) {
+        let l = Login(relay: relay, secret: secret, authTag: authTag)
+        guard l != login else { return }
+        login = l
+        refused = false
+        tries = [:]
+        fresh = true
+    }
+
+    func signOut() {
+        login = nil
+    }
+
+    /// At launch, before the client starts (Model.launch): the newest 3
+    /// reports, one at a time. What fails stays for `post`.
     @MainActor
     func postFirst(relay: String, secret: String, authTag: String?) async {
-        let made = { (u: URL) -> Date in
-            (try? u.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-        }
-        let dirs = ((try? FileManager.default.contentsOfDirectory(at: pending, includingPropertiesForKeys: [.creationDateKey])) ?? [])
-            .sorted { made($0) > made($1) }
-            .filter { !busy.contains($0.lastPathComponent) }
-            .prefix(3)
+        signIn(relay: relay, secret: secret, authTag: authTag)
+        let dirs = next(3)
+        guard !dirs.isEmpty else { return }
         // All of them now: a timeout may start the client (and `post`)
         // while the first is still uploading.
-        early.formUnion(dirs.map(\.lastPathComponent))
-        for dir in dirs {
-            let name = dir.lastPathComponent
-            guard let report = crashReport(dir: dir.path) else {
-                Crash.log("report \(name) has nothing worth posting; removed")
-                try? FileManager.default.removeItem(at: dir)
-                early.remove(name)
-                continue
-            }
-            Crash.log("posting report \(name) before the sync starts")
-            do {
-                let id = try await postCrashReport(relayUrl: relay, secret: secret, authTag: authTag,
-                                                   channel: Crash.channel, report: report)
-                Crash.log("report \(name) posted as \(id)")
-                try? FileManager.default.removeItem(at: dir)
-            } catch {
-                Crash.log("report \(name) not sent at launch: \(error); kept on disk")
-            }
-            early.remove(name)
-        }
+        busy.formUnion(dirs.map(\.lastPathComponent))
+        Crash.log("posting \(dirs.count) report(s) before the sync starts")
+        for dir in dirs { await send(dir) }
     }
 
     /// From Model.init when nothing logged in: the reports wait on disk.
@@ -132,99 +167,96 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
         }
     }
 
-    /// From Model.bump, on the main thread. Online, post each pending
-    /// report (summary + its JSON attached); its folder goes only once the
-    /// relay confirms the message. A failed upload or send is logged and
-    /// tried again on the next reconnect or 30 s later, at most 3 times a
-    /// launch; the folder stays until then.
+    /// From Model.bump, on the main thread: online, post what is pending.
+    /// A failure is tried again on the next reconnect or 30 s later, at
+    /// most 3 times a launch.
     func post(_ client: Client) {
-        if sender !== client {
-            sending = [:]
-            busy = []
-            sender = client
+        if self.client !== client {
+            self.client = client
             fresh = true
             lastConn = nil
         }
         let conn = client.conn()
         if conn != lastConn {
             if conn == .online, lastConn != nil { fresh = true }
-            if !pendingNames.isEmpty || !sending.isEmpty {
-                Crash.log("relay \(conn), \(pendingNames.count) report(s) pending, \(sending.count) sent unconfirmed")
+            if hasPending {
+                Crash.log("relay \(conn), \(pendingNames.count) report(s) pending, \(busy.count) posting")
             }
             lastConn = conn
         }
-        if !sending.isEmpty {
-            let open = Set(client.unconfirmed())
-            for (id, dir) in sending {
-                if let why = client.sendFailed(id: id) {
-                    Crash.log("report \(dir.lastPathComponent) not sent: \(why); kept on disk")
-                    _ = client.discard(id: id)
-                    retryLater(dir)
-                    sending[id] = nil
-                } else if !open.contains(id) {
-                    Crash.log("report \(dir.lastPathComponent) posted as \(id)")
-                    try? FileManager.default.removeItem(at: dir)
-                    busy.remove(dir.lastPathComponent)
-                    sending[id] = nil
-                }
-            }
-        }
-        guard fresh, conn == .online else { return }
+        guard fresh, conn == .online, login != nil, !refused else { return }
         fresh = false
-        // Newest first, 3 at a time, 10 kept: a crash loop that never got
-        // online leaves a folder per launch, and posting them all at once
-        // is more memory on a phone that may be near its limit.
-        let fm = FileManager.default
-        let made = { (u: URL) -> Date in
-            (try? u.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+        prune()
+        let dirs = next(3 - min(3, busy.count))
+        busy.formUnion(dirs.map(\.lastPathComponent))
+        for dir in dirs {
+            Task { @MainActor in await self.send(dir) }
         }
-        let all = ((try? fm.contentsOfDirectory(at: pending, includingPropertiesForKeys: [.creationDateKey])) ?? [])
-            .sorted { made($0) > made($1) }
-        for old in all.dropFirst(10) where !busy.contains(old.lastPathComponent) && !early.contains(old.lastPathComponent) {
-            Crash.log("report \(old.lastPathComponent) dropped: more than 10 pending")
-            try? fm.removeItem(at: old)
+    }
+
+    /// One report: read off the main thread, then the summary with its JSON
+    /// attached, straight over HTTP (`postCrashReport`). Not `client.send`:
+    /// a refused send there is a "not sent" toast and an upload per try.
+    /// The folder goes once the relay accepts the message.
+    @MainActor
+    private func send(_ dir: URL) async {
+        let name = dir.lastPathComponent
+        defer { busy.remove(name) }
+        guard let who = login, !refused else { return }
+        let path = dir.path
+        let read = Task.detached(priority: .utility, operation: { crashReport(dir: path) })
+        guard let report = await read.value else {
+            Crash.log("report \(name) has nothing worth posting; removed")
+            try? FileManager.default.removeItem(at: dir)
+            return
         }
-        let next = all.prefix(10)
-            .filter { !busy.contains($0.lastPathComponent) && !early.contains($0.lastPathComponent)
-                && tries[$0.lastPathComponent, default: 0] < 3 }
-            .prefix(3 - min(3, busy.count))
-        for dir in next {
-            let name = dir.lastPathComponent
-            guard let report = crashReport(dir: dir.path) else {
-                Crash.log("report \(name) has nothing worth posting; removed")
-                try? fm.removeItem(at: dir)
-                continue
-            }
-            busy.insert(name)
-            tries[name, default: 0] += 1
-            Crash.log("posting report \(name), try \(tries[name]!)")
-            Task { @MainActor in
-                do {
-                    let file = try await client.upload(bytes: Data(report.json.utf8), mime: "application/json")
-                    let id = try client.send(channel: Crash.channel, root: nil, text: report.summary,
-                                             attachments: [file], to: [])
-                    guard self.sender === client else { return }
-                    self.sending[id] = dir
-                } catch {
-                    Crash.log("report \(name) not sent: \(error); kept on disk")
-                    guard self.sender === client else { return }
-                    self.retryLater(dir)
-                }
+        tries[name, default: 0] += 1
+        Crash.log("posting report \(name), try \(tries[name] ?? 0)")
+        do {
+            let id = try await postCrashReport(relayUrl: who.relay, secret: who.secret, authTag: who.authTag,
+                                               channel: Crash.channel, report: report)
+            Crash.log("report \(name) posted as \(id)")
+            try? FileManager.default.removeItem(at: dir)
+        } catch {
+            if Crash.isRefusal(error) {
+                if login == who { refused = true }
+                Crash.log("report \(name) refused: \(error); kept on disk, no more posts this session")
+            } else {
+                Crash.log("report \(name) not sent: \(error); kept on disk")
+                retryLater()
             }
         }
     }
 
-    /// A failed try: free the folder and look again in 30 s (a reconnect
-    /// looks sooner).
-    private func retryLater(_ dir: URL) {
-        busy.remove(dir.lastPathComponent)
+    /// The relay said no (not a member, not allowed to upload): asking
+    /// again this session gets the same answer. A relay error (5xx) or no
+    /// connection may not.
+    private static func isRefusal(_ error: Error) -> Bool {
+        guard case let .Failed(m)? = error as? BuzzError else { return false }
+        return m.contains("relay rejected") || m.contains("upload failed (401") || m.contains("upload failed (403")
+    }
+
+    /// Look again in 30 s (a reconnect looks sooner).
+    private func retryLater() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
             self.fresh = true
-            if let c = self.sender { self.post(c) }
+            if let c = self.client { self.post(c) }
         }
     }
 
-    /// The tab on screen, for breadcrumbs: its label, never message text.
+    /// A tab for the crumbs, never its name: the crumbs post to a shared
+    /// channel, and a private channel's or a DM partner's name isn't for
+    /// it. The tab's kind and the start of its id (a channel's uuid), or
+    /// the page's id (routing, control). `dm` nil: not known.
+    static func tag(_ id: String?, dm: Bool?) -> String {
+        guard let id, !id.isEmpty else { return "" }
+        guard channelPage(id) != nil else { return id }
+        let kind = dm.map { $0 ? "dm" : "ch" } ?? "tab"
+        return "\(kind):\(id.prefix(6))"
+    }
+
+    /// The tab on screen, for breadcrumbs: its `tag`, never its name or
+    /// message text.
     var tab = ""
     private var lines: [String] = []
     private var timer: Timer?

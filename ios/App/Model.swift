@@ -128,6 +128,7 @@ final class Model {
         client?.flush()
         if let c = client { Push.shared.stop(c, relay: relay) }
         client = nil
+        Crash.shared.signOut()
         Keychain.delete()
         Keychain.delete(account: "relay")
         UserDefaults.standard.removeObject(forKey: "chosen")
@@ -151,6 +152,7 @@ final class Model {
         client = try Client(relayUrl: relay, secret: secret, chosen: chosen,
                             readSlot: slot, readClient: cid, authTag: authTag, listener: Poke(model: self))
         self.relay = relay
+        Crash.shared.signIn(relay: relay, secret: secret, authTag: authTag)
         // The notification extension reads the relay from here.
         Keychain.save(relay, account: "relay")
         // Tab order used to live only on this phone: send it up once, and
