@@ -168,7 +168,7 @@ Asks also come to the phone from aei's own sender (`host/ask-push.py` on infra-b
 - The open asks are the Control chip's open requests; an ask the watcher marked `ask-relayed` (you
   answered an agent's ask in its thread) no longer flags (`needs.rs`, the sender's `needs_lucian`).
 `ios/run-sim.sh` with `BUZZ_ALERTS_DEMO=1` runs the Live Activity locally on the simulator (hurting,
-then waiting, then ended, 8 s apart): `simctl push` can't start one.
+then waiting, then ended, 30 s apart): `simctl push` can't start one.
 
 ## Operator loop settings
 
