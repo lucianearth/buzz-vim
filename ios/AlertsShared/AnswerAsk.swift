@@ -10,14 +10,17 @@ import UIKit
 /// It signs as lucian, so like the notification actions
 /// (`.authenticationRequired` in AlertsApp.swift) it answers only from an
 /// unlocked phone: iOS 26 asks for the unlock first, and `perform` refuses
-/// while locked on every version.
+/// while locked on every version (from about 10 s after the lock, when
+/// protected data goes; no public API sees the lock sooner).
 struct AnswerAsk: LiveActivityIntent {
     static var title: LocalizedStringResource = "Answer an ask"
     static var openAppWhenRun = false
-    static var authenticationPolicy: IntentAuthenticationPolicy {
-        if #available(iOS 26, *) { return .requiresAuthentication }
-        return .alwaysAllowed
-    }
+    // A literal (not an #available branch), so the build's App Intents
+    // metadata can carry it. iOS 26 asks for the unlock on Live Activity
+    // buttons; where iOS doesn't, the guard in `perform` refuses.
+    static var authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
+    // It reacts as lucian on any id it's given: not a Shortcuts action.
+    static var isDiscoverable = false
 
     @Parameter(title: "Ask") var ask: String
     @Parameter(title: "Reaction") var emoji: String
