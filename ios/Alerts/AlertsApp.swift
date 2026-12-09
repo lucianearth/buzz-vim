@@ -52,7 +52,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 }
 
 /// Reports the tokens ask-push needs (device, push-to-start, the live
-/// activity's) in the app channel, whenever any of them changes.
+/// activity's) in the app channel, whenever any of them changes. One post at
+/// a time, at least a second apart, so the newest message (the sender keeps
+/// only that one, by its created_at in seconds) is always the latest state.
 @MainActor
 final class Tokens {
     static let shared = Tokens()
@@ -60,63 +62,87 @@ final class Tokens {
     private var pushToStart: String?
     private var activity: [String: Any]?
     private var watched = Set<String>()
+    private var posting = false
+    private var dirty = false
     private let sentKey = "tokens.sent"
 
     func start() {
+        // Start from what was last posted, so a launch never posts a partial set.
+        if let data = UserDefaults.standard.string(forKey: sentKey)?.data(using: .utf8),
+           let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            device = o["device"] as? String
+            pushToStart = o["push_to_start"] as? String
+            activity = o["activity"] as? [String: Any]
+        }
         Task {
             for await data in Activity<AskAttributes>.pushToStartTokenUpdates {
                 pushToStart = hex(data)
-                await report()
+                report()
             }
         }
         Task {
-            for activity in Activity<AskAttributes>.activities { watch(activity) }
-            for await activity in Activity<AskAttributes>.activityUpdates { watch(activity) }
+            let live = Activity<AskAttributes>.activities
+            // Ended or dismissed while the app was not running: say so.
+            if let id = activity?["id"] as? String, !live.contains(where: { $0.id == id }) {
+                activity = nil
+                report()
+            }
+            for a in live { watch(a) }
+            for await a in Activity<AskAttributes>.activityUpdates { watch(a) }
         }
     }
 
     func set(device: String) {
         self.device = device
-        Task { await report() }
+        report()
     }
 
     private func watch(_ a: Activity<AskAttributes>) {
         guard watched.insert(a.id).inserted else { return }
-        // First seen: the sender restarts an activity at 7.5 h from this.
-        let startedKey = "started.\(a.id)"
-        if UserDefaults.standard.object(forKey: startedKey) == nil {
-            UserDefaults.standard.set(Int(Date().timeIntervalSince1970), forKey: startedKey)
-        }
-        let started = UserDefaults.standard.integer(forKey: startedKey)
+        // First seen (push-to-start wakes the app for it): the sender restarts an activity at 7.5 h from its own
+        // start time or this, whichever is earlier.
+        let started = Int(Date().timeIntervalSince1970)
         Task {
             for await data in a.pushTokenUpdates {
-                activity = ["id": a.id, "token": hex(data), "started_at": started]
-                await report()
+                let first = (activity?["id"] as? String == a.id ? activity?["started_at"] as? Int : nil) ?? started
+                activity = ["id": a.id, "token": hex(data), "started_at": first]
+                report()
             }
         }
         Task {
             for await state in a.activityStateUpdates where state == .ended || state == .dismissed {
                 if activity?["id"] as? String == a.id {
                     activity = nil
-                    await report()
+                    report()
                 }
             }
         }
     }
 
-    /// Post the tokens when they differ from the last ones posted.
-    private func report() async {
+    private func snapshot() -> (object: [String: Any], key: String) {
         var o: [String: Any] = ["type": "tokens", "activity": activity.map { $0 as Any } ?? NSNull()]
         if let device { o["device"] = device }
         if let pushToStart { o["push_to_start"] = pushToStart }
         let key = String(decoding: (try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys])) ?? Data(),
                          as: UTF8.self)
-        guard key != UserDefaults.standard.string(forKey: sentKey) else { return }
-        do {
-            try await Link.post(o)
-            UserDefaults.standard.set(key, forKey: sentKey)
-        } catch {
-            // The next change, or the next launch, tries again.
+        return (o, key)
+    }
+
+    /// Post the tokens when they differ from the last ones posted; a change
+    /// during a post is posted after it.
+    private func report() {
+        guard !posting else { dirty = true; return }
+        posting = true
+        Task {
+            repeat {
+                dirty = false
+                try? await Task.sleep(for: .seconds(1.1))   // gather the burst at launch; one post per second
+                let (o, key) = snapshot()
+                if key != UserDefaults.standard.string(forKey: sentKey), (try? await Link.post(o)) != nil {
+                    UserDefaults.standard.set(key, forKey: sentKey)
+                }
+            } while dirty
+            posting = false
         }
     }
 }
