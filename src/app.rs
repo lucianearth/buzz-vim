@@ -2877,9 +2877,12 @@ impl App {
         self.read_width = (w < self.body_max).then_some(w.max(Self::MIN_WIDTH));
     }
 
+    /// The link under a click. Code is copied with `f` only: a click or
+    /// drag on it picks the message or its text, as on any other text.
     fn link_at(&self, col: u16, row: u16) -> Option<String> {
         self.links
             .iter()
+            .filter(|l| !l.url.starts_with(crate::links::COPY))
             .find(|l| {
                 let r = l.rect;
                 col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height

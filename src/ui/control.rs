@@ -453,8 +453,8 @@ pub(super) fn draw_control(
         (None, None) => "overview".into(),
     };
     let keys = match (&topic, &note) {
-        (_, Some(n)) if n.is_request() => "j k scroll  1-9 vote  o images  r reload",
-        (_, Some(_)) => "j k scroll  o images  r reload",
+        (_, Some(n)) if n.is_request() => "j k scroll  1-9 vote  f links  o images  r reload",
+        (_, Some(_)) => "j k scroll  f links  o images  r reload",
         (None, None) => "j k ⏎ open  1-9 vote  r reload",
         _ => "j k ⏎ pick  r reload",
     };
@@ -857,7 +857,8 @@ fn draw_note(
         }
     }
     for (y, x, lw, k, url) in links {
-        if y < scroll || y >= scroll + view.height || x >= w.min(view.width) {
+        // Rows past MAX_ROWS were clipped, not drawn.
+        if y >= MAX_ROWS || y < scroll || y >= scroll + view.height || x >= w.min(view.width) {
             continue;
         }
         app.links.push(crate::app::LinkHit {
@@ -1675,6 +1676,16 @@ mod tests {
             .skip(code.x as usize)
             .collect();
         assert!(row.starts_with("buzz control get"), "{row}");
+        // A click on code copies nothing: that is f's job.
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        app.actions.clear();
+        app.on_term(TermEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: code.x,
+            row: code.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!app.actions.iter().any(|a| matches!(a, Action::Copy(_))));
         key(&mut app, KeyCode::Char('f'));
         assert_eq!(app.mode, Mode::Hint);
         key(&mut app, KeyCode::Esc);
