@@ -31,6 +31,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
         application.registerForRemoteNotifications()
         Tokens.shared.start()
+        #if targetEnvironment(simulator)
+        Demo.runIfAsked()
+        #endif
         return true
     }
 

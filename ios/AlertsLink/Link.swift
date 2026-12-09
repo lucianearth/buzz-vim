@@ -49,6 +49,10 @@ enum Link {
 /// closes it everywhere (aei ask-watch's close rule).
 enum Answer {
     static func send(ask: String, emoji: String) async throws {
+        #if targetEnvironment(simulator)
+        // The BUZZ_ALERTS_DEMO activity's asks (Demo.swift) aren't on the relay.
+        if ask.hasPrefix("demo-") { return NSLog("buzz-alerts demo: answered %@ with %@", ask, emoji) }
+        #endif
         let l = try Link.login()
         _ = try await alertReact(relayUrl: l.relay, secret: l.secret, authTag: l.authTag, target: ask, emoji: emoji)
     }

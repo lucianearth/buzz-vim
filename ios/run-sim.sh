@@ -9,7 +9,8 @@
 # the same env, attached to the console (the "buzz-vim crash:" lines) until
 # the app exits or ^C. APP=alerts builds and launches Buzz Alerts instead,
 # with the same env: it logs in from BUZZ_VIM_NSEC when the Keychain has no
-# Buzz Vim login (Link.login, simulator only).
+# Buzz Vim login (Link.login, simulator only). BUZZ_ALERTS_DEMO=1 (APP=alerts)
+# runs a local Live Activity: hurting, waiting 8 s later, ended 8 s after that.
 set -euo pipefail
 cd "$(dirname "$0")"
 xcodegen generate --quiet
@@ -32,7 +33,8 @@ print(max(found, key=lambda f: ver(f[0]))[1] if found else "")
 [ -n "${BUZZ_VIM_NSEC:-}" ] || echo "warning: BUZZ_VIM_NSEC unset: the app starts logged out and posts no crash report"
 launch() {
   SIMCTL_CHILD_BUZZ_VIM_NSEC="${BUZZ_VIM_NSEC:-}" SIMCTL_CHILD_BUZZ_VIM_AUTH_TAG="${BUZZ_VIM_AUTH_TAG:-}" \
-    SIMCTL_CHILD_BUZZ_VIM_FORCE_PANIC="${BUZZ_VIM_FORCE_PANIC:-}" xcrun simctl launch "$@" "$udid" "$bundle"
+    SIMCTL_CHILD_BUZZ_VIM_FORCE_PANIC="${BUZZ_VIM_FORCE_PANIC:-}" \
+    SIMCTL_CHILD_BUZZ_ALERTS_DEMO="${BUZZ_ALERTS_DEMO:-}" xcrun simctl launch "$@" "$udid" "$bundle"
 }
 if [ "${RELAUNCH:-}" = 1 ]; then
   launch --terminate-running-process --console-pty
