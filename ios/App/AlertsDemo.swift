@@ -3,10 +3,10 @@ import ActivityKit
 import Foundation
 
 /// Simulator only: `xcrun simctl push` can't start a Live Activity, so with
-/// BUZZ_ALERTS_DEMO=1 (run-sim.sh APP=alerts) the app runs one locally from
+/// BUZZ_ALERTS_DEMO=1 (run-sim.sh) Buzz Vim runs one locally from
 /// the sender's own content-state type: hurting, then waiting, then ended,
 /// about 8 s apart. Its asks have "demo-" ids, which Answer.send skips.
-enum Demo {
+enum AlertsDemo {
     static func runIfAsked() {
         guard ProcessInfo.processInfo.environment["BUZZ_ALERTS_DEMO"] == "1" else { return }
         Task { await run() }
@@ -36,17 +36,17 @@ enum Demo {
             a = try Activity.request(attributes: AskAttributes(owner: "demo"),
                                      content: ActivityContent(state: hurting, staleDate: nil), pushType: nil)
         } catch {
-            NSLog("buzz-alerts demo: start failed: %@", "\(error)")
+            NSLog("buzz-vim alerts demo: start failed: %@", "\(error)")
             return
         }
-        NSLog("buzz-alerts demo: started %@ (hurting, 3)", a.id)
+        NSLog("buzz-vim alerts demo: started %@ (hurting, 3)", a.id)
         try? await Task.sleep(for: .seconds(8))
         await a.update(ActivityContent(state: waiting, staleDate: nil))
-        NSLog("buzz-alerts demo: updated %@ (waiting, 2)", a.id)
+        NSLog("buzz-vim alerts demo: updated %@ (waiting, 2)", a.id)
         try? await Task.sleep(for: .seconds(8))
         await a.end(ActivityContent(state: AskAttributes.ContentState(level: "none", count: 0, asks: []), staleDate: nil),
                     dismissalPolicy: .immediate)
-        NSLog("buzz-alerts demo: ended %@", a.id)
+        NSLog("buzz-vim alerts demo: ended %@", a.id)
     }
 }
 #endif

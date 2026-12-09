@@ -237,11 +237,20 @@ final class Push {
     }
 }
 
-/// Hands the APNs token to `Push`.
+/// Sets up the alert half at launch (`Alerts.launch`) and hands the APNs
+/// token to `Push` (Buzz's gateway) and to `Tokens` (aei's ask-push): one
+/// token, two senders.
 final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        Alerts.launch()
+        return true
+    }
+
     func application(_ application: UIApplication,
                      didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
         Push.shared.registered(token: deviceToken)
+        Task { @MainActor in Tokens.shared.set(device: deviceToken) }
     }
 
     func application(_ application: UIApplication,

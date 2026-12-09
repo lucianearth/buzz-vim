@@ -46,7 +46,7 @@ final class Model {
     /// Where Home goes for a tapped channel or message link.
     @ObservationIgnored var follow: (Follow) -> Void = { _ in }
     /// Local notifications for new tab-0 rows.
-    private let notifier = Notifier()
+    private let notifier = Notifier.shared
     /// The relay we're logged in to.
     private var relay = Model.defaultRelay
 

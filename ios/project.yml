@@ -9,10 +9,10 @@ settings:
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "5.0"
-    # Buzz Alerts: ask-push's ASK_PUSH_CHANNEL, the private channel the app and
-    # its notification extension post tokens and receipts in (members: lucian
-    # and the infra-box watcher): #buzz-alerts-app. Empty: nothing is posted,
-    # the app says so.
+    # The alert half (App/Alerts.swift): ask-push's ASK_PUSH_CHANNEL, the
+    # private channel the app and its notification extension post tokens and
+    # receipts in (members: lucian and the infra-box watcher): #buzz-alerts-app.
+    # Empty: nothing is posted.
     ALERT_APP_CHANNEL: "a14ad352-6b44-4af1-94e0-765a00167c47"
     CODE_SIGN_STYLE: Automatic
 targets:
@@ -22,9 +22,11 @@ targets:
     sources:
       - path: App
       - path: Shared
+      - path: AlertsShared
       - path: Generated/buzz_vim_ffi.swift
     dependencies:
       - target: NotificationService
+      - target: AlertsWidget
       - framework: BuzzVimCore.xcframework
         embed: false
       - sdk: Security.framework
@@ -42,6 +44,9 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         # The Keychain group the notification extension shares (Keychain.swift).
         KeychainGroup: $(AppIdentifierPrefix)com.lucianhymer.buzzvim.shared
+        AlertAppChannel: $(ALERT_APP_CHANNEL)
+        # The asks' Live Activity (AlertsWidget), started by ask-push.
+        NSSupportsLiveActivities: true
         NSCameraUsageDescription: Scan the pairing code Buzz Desktop shows, to log in.
         NSFaceIDUsageDescription: Face ID unlocks a sealed secret before it shows.
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
@@ -58,7 +63,8 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         ENABLE_USER_SCRIPT_SANDBOXING: NO
-  # Turns the gateway's content-free wake into the message (push_note).
+  # Turns the gateway's content-free wake into the message (push_note), and
+  # posts the receipt of ask-push's hurting-ask alerts (they carry `ask`).
   NotificationService:
     type: app-extension
     platform: iOS
@@ -80,6 +86,7 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         KeychainGroup: $(AppIdentifierPrefix)com.lucianhymer.buzzvim.shared
+        AlertAppChannel: $(ALERT_APP_CHANNEL)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
@@ -89,50 +96,12 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_ENTITLEMENTS: NotificationService.entitlements
         ENABLE_USER_SCRIPT_SANDBOXING: NO
-  # Buzz Alerts (checklist d2b68f40): lucian's alert app. A Live Activity
-  # colored by the highest open ask level, Time Sensitive alerts for hurting
-  # asks, go/decline as lucian. Pushes come from aei host/ask-push.py on
-  # infra-box (APNS_TOPIC = this bundle id). It reads lucian's key from Buzz
-  # Vim's shared Keychain group, so Buzz Vim must be logged in on the phone.
-  BuzzAlerts:
-    type: application
-    platform: iOS
-    sources:
-      - path: Alerts
-      - path: App/Assets.xcassets
-      - path: AlertsShared
-      - path: AlertsLink
-      - path: Shared
-      - path: Generated/buzz_vim_ffi.swift
-    dependencies:
-      - target: BuzzAlertsWidget
-      - target: BuzzAlertsNotificationService
-      - framework: BuzzVimCore.xcframework
-        embed: false
-      - sdk: Security.framework
-      - sdk: SystemConfiguration.framework
-      - sdk: CoreFoundation.framework
-      - sdk: libresolv.tbd
-    info:
-      path: Alerts/Info.plist
-      properties:
-        CFBundleDisplayName: Buzz Alerts
-        CFBundleShortVersionString: $(MARKETING_VERSION)
-        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        UILaunchScreen: {}
-        ITSAppUsesNonExemptEncryption: false
-        KeychainGroup: $(AppIdentifierPrefix)com.lucianhymer.buzzvim.shared
-        AlertAppChannel: $(ALERT_APP_CHANNEL)
-        NSSupportsLiveActivities: true
-        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.lucianhymer.buzzalerts
-        TARGETED_DEVICE_FAMILY: "1"
-        CODE_SIGN_ENTITLEMENTS: Alerts.entitlements
-        ENABLE_USER_SCRIPT_SANDBOXING: NO
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-  BuzzAlertsWidget:
+  # The asks' Live Activity and Dynamic Island (checklist d2b68f40, folded
+  # in from the Buzz Alerts app): colored by the highest open ask level, with
+  # go/decline buttons (AnswerAsk, run in the app). Pushes come from aei
+  # host/ask-push.py on infra-box (APNS_TOPIC = com.lucianhymer.buzzvim; the
+  # Live Activity topic is com.lucianhymer.buzzvim.push-type.liveactivity).
+  AlertsWidget:
     type: app-extension
     platform: iOS
     sources:
@@ -144,47 +113,14 @@ targets:
     info:
       path: AlertsWidget/Info.plist
       properties:
-        CFBundleDisplayName: Buzz Alerts
+        CFBundleDisplayName: Buzz Vim
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.lucianhymer.buzzalerts.Widget
+        PRODUCT_BUNDLE_IDENTIFIER: com.lucianhymer.buzzvim.AlertsWidget
         TARGETED_DEVICE_FAMILY: "1"
         # AnswerAsk's perform runs in the app; here it is only its parameters.
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) ALERTS_WIDGET
-  # Posts each hurting alert's delivery receipt (push_id) for ask-push.
-  BuzzAlertsNotificationService:
-    type: app-extension
-    platform: iOS
-    sources:
-      - path: AlertsNotificationService
-      - path: AlertsLink
-      - path: Shared
-      - path: Generated/buzz_vim_ffi.swift
-    dependencies:
-      - framework: BuzzVimCore.xcframework
-        embed: false
-      - sdk: Security.framework
-      - sdk: SystemConfiguration.framework
-      - sdk: CoreFoundation.framework
-      - sdk: libresolv.tbd
-    info:
-      path: AlertsNotificationService/Info.plist
-      properties:
-        CFBundleDisplayName: Buzz Alerts
-        CFBundleShortVersionString: $(MARKETING_VERSION)
-        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        KeychainGroup: $(AppIdentifierPrefix)com.lucianhymer.buzzvim.shared
-        AlertAppChannel: $(ALERT_APP_CHANNEL)
-        NSExtension:
-          NSExtensionPointIdentifier: com.apple.usernotifications.service
-          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.lucianhymer.buzzalerts.NotificationService
-        TARGETED_DEVICE_FAMILY: "1"
-        CODE_SIGN_ENTITLEMENTS: AlertsNotificationService.entitlements
-        ENABLE_USER_SCRIPT_SANDBOXING: NO
