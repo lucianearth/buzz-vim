@@ -688,7 +688,17 @@ fn draw_note(
         ));
     }
     let mut top = vec![Line::from(head), Line::raw("")];
-    top.extend(render_markdown_links(&n.summary, inner, &[], &|_| None).lines);
+    let summary = render_markdown_links(&n.summary, inner, &[], &|_| None);
+    // The summary's links and code, as rows of the laid-out note, for `f`.
+    let links: Vec<(u16, u16, u16, usize, String)> = summary
+        .at
+        .iter()
+        .map(|&(row, col, w, k)| {
+            let url = summary.urls[k].clone();
+            ((top.len() + row) as u16, col as u16, w as u16, k, url)
+        })
+        .collect();
+    top.extend(summary.lines);
     let counts = app.control.reaction_counts(n);
     if !counts.is_empty() {
         let mut spans = vec![];
@@ -845,6 +855,16 @@ fn draw_note(
         for x in 0..w.min(view.width) {
             out[(view.x + x, view.y + row)] = buf[(x, scroll + row)].clone();
         }
+    }
+    for (y, x, lw, k, url) in links {
+        if y < scroll || y >= scroll + view.height || x >= w.min(view.width) {
+            continue;
+        }
+        app.links.push(crate::app::LinkHit {
+            rect: Rect::new(view.x + x, view.y + y - scroll, lw.min(view.width - x), 1),
+            url,
+            key: (n.id.clone(), k),
+        });
     }
     for (iy, rows, url, cols) in placed {
         // Only a picture that is fully on screen.
@@ -1616,6 +1636,51 @@ mod tests {
                 .0
                 .contains("only the note's approvers")
         );
+    }
+
+    #[test]
+    fn f_follows_a_notes_links_and_copies_its_code() {
+        let me = Keys::generate();
+        let mut app = App::new(me.public_key().to_hex(), None);
+        app.control.loaded = true;
+        let k = Keys::generate();
+        let content = format!(
+            "Answer in buzz://message?channel=c1&id=m1 or run `buzz control get`.\n\n{DETAILS_FENCE}\n{{}}\n```"
+        );
+        let tags = vec![
+            t(&["h", CH]),
+            t(&["t", "control"]),
+            t(&["control-topic", "ask"]),
+            t(&["control-day", "2026-10-21"]),
+            t(&["control-source", "build-box"]),
+            t(&["control-schema", "ask/1"]),
+        ];
+        let e = ev(&k, 9, &content, tags, 1_792_600_000);
+        app.control.apply(&e);
+        key(&mut app, KeyCode::Char('C'));
+        app.control_topic = Some("ask".into());
+        app.control_note = Some(e.id.to_hex());
+        let s = screen(&mut app, 120, 40);
+        let starts = app.link_starts();
+        let urls: Vec<&str> = starts.iter().map(|(_, u)| u.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec!["buzz://message?channel=c1&id=m1", "copy:buzz control get"]
+        );
+        // Each hint sits on its own text.
+        let rows: Vec<&str> = s.lines().collect();
+        let (code, _) = &starts[1];
+        let row: String = rows[code.y as usize]
+            .chars()
+            .skip(code.x as usize)
+            .collect();
+        assert!(row.starts_with("buzz control get"), "{row}");
+        key(&mut app, KeyCode::Char('f'));
+        assert_eq!(app.mode, Mode::Hint);
+        key(&mut app, KeyCode::Esc);
+        // A followed message link leaves the view for the channel.
+        app.follow("buzz://message?channel=c1&id=m1");
+        assert!(!app.control_view);
     }
 
     #[test]

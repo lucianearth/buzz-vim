@@ -1097,7 +1097,6 @@ impl App {
             | KeyCode::Char('o')
             | KeyCode::Char('O')
             | KeyCode::Char('n')
-            | KeyCode::Char('f')
             | KeyCode::Char('l')
             | KeyCode::Enter
             | KeyCode::Right
@@ -1333,8 +1332,10 @@ impl App {
                 });
                 if same {
                     // Already here: just pick the reply, keep the timeline as
-                    // is, and show it (a link followed from the routing view).
+                    // is, and show it (a link followed from the routing or
+                    // Control view).
                     self.routing_view = false;
+                    self.control_view = false;
                     if let Some((_, Some(pick))) = jump.thread {
                         self.thread_selected = Some(pick);
                         self.focus = Pane::Thread;
@@ -1366,6 +1367,7 @@ impl App {
 
     fn goto(&mut self, j: Jump) {
         self.routing_view = false;
+        self.control_view = false;
         let left = self.current() != Some(j.channel.as_str());
         let i = match self.tabs.iter().position(|t| *t == j.channel) {
             Some(i) => i,
@@ -2161,7 +2163,7 @@ impl App {
                 KeyCode::Char(c) if !ctrl => {
                     matches!(
                         c,
-                        'q' | 'Q' | '1'..='9' | '!' | 'L' | 'H' | 'c' | 'a' | 'w' | '?'
+                        'q' | 'Q' | '1'..='9' | '!' | 'L' | 'H' | 'c' | 'a' | 'w' | '?' | 'f'
                     )
                 }
                 KeyCode::Tab | KeyCode::BackTab => true,
