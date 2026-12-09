@@ -407,12 +407,12 @@ impl Board {
     /// well-formed ask counts on its own ([`Note::is_ask`]): several asks
     /// from one source on one day are separate asks, not a day's note.
     pub fn latest(&self) -> Vec<&Note> {
-        let mut best: HashMap<(&str, &str, &str, &str), &Note> = HashMap::new();
+        let mut best: HashMap<(&str, &str, &str, Option<&str>), &Note> = HashMap::new();
         for n in self.notes.values() {
             let (Some(d), Some(s)) = (n.day.as_deref(), n.source.as_deref()) else {
                 continue;
             };
-            let one = if n.is_ask() { n.id.as_str() } else { "" };
+            let one = n.is_ask().then_some(n.id.as_str());
             let k = (n.topic.as_str(), d, s, one);
             match best.get(&k) {
                 Some(b) if (b.created_at, &b.id) >= (n.created_at, &n.id) => {}
@@ -1290,8 +1290,13 @@ impl Board {
                     .copied()
                     .filter(|n| n.day == latest_day)
                     .collect();
-                newest.sort_by(|a, b| a.source.cmp(&b.source));
-                // The worst note speaks for the day; the first source on a tie.
+                newest.sort_by(|a, b| {
+                    a.source
+                        .cmp(&b.source)
+                        .then_with(|| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)))
+                });
+                // The worst note speaks for the day; the first source on a
+                // tie, then the newest written (asks share a day and source).
                 let worst = newest
                     .iter()
                     .copied()
@@ -1913,7 +1918,8 @@ mod tests {
     /// An ask note by `keys` naming `op`, with details `d`, declaring go 👍
     /// and decline 👎 when `actions`.
     fn ask_ev(keys: &Keys, op: &str, d: &Value, actions: bool, at: u64) -> Event {
-        let content = format!("Waiting on you: x\n\n{DETAILS_FENCE}\n{d:#}\n```");
+        let what = d["what"].as_str().unwrap_or("x");
+        let content = format!("Waiting on you: {what}\n\n{DETAILS_FENCE}\n{d:#}\n```");
         let mut tags: Vec<&[&str]> = vec![
             &["h", CH],
             &[TAG_TOPIC, ASK_TOPIC],
@@ -2122,7 +2128,11 @@ mod tests {
         let op = lucian.public_key().to_hex();
         let mut b = Board::new(CH);
         let asks: Vec<Event> = (1..=3)
-            .map(|i| ask_ev(&bot, &op, &ask_details(), true, i * 10))
+            .map(|i| {
+                let mut d = ask_details();
+                d["what"] = json!(format!("ask {i}"));
+                ask_ev(&bot, &op, &d, true, i * 10)
+            })
             .collect();
         for e in &asks {
             b.apply(e);
@@ -2140,10 +2150,18 @@ mod tests {
             .find(|r| r.topic == ASK_TOPIC)
             .unwrap()
             .open;
+        // All three are open, so the count matches the rows (a closed ask
+        // keeps its row and leaves the count).
         assert_eq!(open, ids(ASK_TOPIC).len());
-        let tile = b.tiles("2026-12-07");
-        let tile = tile.iter().find(|t| t.topic == ASK_TOPIC).unwrap();
-        assert_eq!(tile.open, 3);
+        // The newest of equally bad asks speaks for the tile, every time.
+        for _ in 0..8 {
+            let tiles = b.tiles("2026-12-07");
+            let tile = tiles.iter().find(|t| t.topic == ASK_TOPIC).unwrap();
+            assert_eq!(
+                (tile.open, tile.line.as_str()),
+                (3, "Waiting on you: ask 3")
+            );
+        }
         // A malformed ask is an ordinary note: it still keeps one per day.
         let bad = json!({"level": "loud"});
         b.apply(&ask_ev(&bot, &op, &bad, true, 40));
