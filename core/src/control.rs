@@ -39,6 +39,10 @@ pub const ASK_TOPIC: &str = "ask";
 /// The tag on the watcher's (aei ask-watch) ping replies in an ask's
 /// thread; an approver's reaction on a ping counts as one on the ask.
 pub const TAG_ASK_PING: &str = "ask-ping";
+/// The tag on the watcher's mark in an ask's thread once lucian answered
+/// an agent's ask in its linked thread: still open until its asker closes
+/// it, but no longer his (aei ask-watch `RELAYED_TAG`).
+pub const TAG_ASK_RELAYED: &str = "ask-relayed";
 /// The longest an ask's text fields may be, in chars.
 pub const ASK_FIELD_MAX: usize = 2000;
 /// The text fields every ask's details carry.
@@ -281,6 +285,8 @@ struct Reply {
     status: Option<(String, Option<String>)>,
     /// An ask ping ([`TAG_ASK_PING`]).
     ping: bool,
+    /// The watcher's [`TAG_ASK_RELAYED`] mark (with a value).
+    relayed: bool,
 }
 
 /// A request's status now.
@@ -353,6 +359,8 @@ impl Board {
                             .next()
                             .and_then(|s| Some((s.get(1)?.clone(), s.get(2).cloned()))),
                         ping: is_ask_ping(ev),
+                        relayed: crate::checklist::WATCHERS.contains(&ev.pubkey.to_hex().as_str())
+                            && tag_rows(ev, TAG_ASK_RELAYED).any(|s| s.len() > 1),
                     });
                     return true;
                 }
@@ -520,6 +528,16 @@ impl Board {
 
     pub fn reply_count(&self, note: &Note) -> usize {
         self.replies.get(&note.id).map_or(0, Vec::len)
+    }
+
+    /// Whether the watcher marked this ask [`TAG_ASK_RELAYED`] in its thread
+    /// here (aei ask-push `needs_lucian`: such an ask is no longer lucian's).
+    pub fn relayed(&self, note: &Note) -> bool {
+        self.replies
+            .get(&note.id)
+            .into_iter()
+            .flatten()
+            .any(|r| r.relayed)
     }
 
     /// The note that replaced a request, if any, from the same author and
