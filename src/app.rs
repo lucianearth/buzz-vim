@@ -1097,7 +1097,6 @@ impl App {
             | KeyCode::Char('o')
             | KeyCode::Char('O')
             | KeyCode::Char('n')
-            | KeyCode::Char('f')
             | KeyCode::Char('l')
             | KeyCode::Enter
             | KeyCode::Right
@@ -1333,8 +1332,10 @@ impl App {
                 });
                 if same {
                     // Already here: just pick the reply, keep the timeline as
-                    // is, and show it (a link followed from the routing view).
+                    // is, and show it (a link followed from the routing or
+                    // Control view).
                     self.routing_view = false;
+                    self.control_view = false;
                     if let Some((_, Some(pick))) = jump.thread {
                         self.thread_selected = Some(pick);
                         self.focus = Pane::Thread;
@@ -1366,6 +1367,7 @@ impl App {
 
     fn goto(&mut self, j: Jump) {
         self.routing_view = false;
+        self.control_view = false;
         let left = self.current() != Some(j.channel.as_str());
         let i = match self.tabs.iter().position(|t| *t == j.channel) {
             Some(i) => i,
@@ -2161,7 +2163,7 @@ impl App {
                 KeyCode::Char(c) if !ctrl => {
                     matches!(
                         c,
-                        'q' | 'Q' | '1'..='9' | '!' | 'L' | 'H' | 'c' | 'a' | 'w' | '?'
+                        'q' | 'Q' | '1'..='9' | '!' | 'L' | 'H' | 'c' | 'a' | 'w' | '?' | 'f'
                     )
                 }
                 KeyCode::Tab | KeyCode::BackTab => true,
@@ -2875,9 +2877,12 @@ impl App {
         self.read_width = (w < self.body_max).then_some(w.max(Self::MIN_WIDTH));
     }
 
+    /// The link under a click. Code is copied with `f` only: a click or
+    /// drag on it picks the message or its text, as on any other text.
     fn link_at(&self, col: u16, row: u16) -> Option<String> {
         self.links
             .iter()
+            .filter(|l| !l.url.starts_with(crate::links::COPY))
             .find(|l| {
                 let r = l.rect;
                 col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height

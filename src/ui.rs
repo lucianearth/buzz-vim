@@ -3819,7 +3819,9 @@ fn inline(
                     Some(c) if !c.trim().is_empty() => c.to_string(),
                     _ => code,
                 };
-                out.push((Span::styled(code, theme::code()), None));
+                // Hinted like a code block: `f` copies it.
+                out.push((Span::styled(code.clone(), theme::code()), Some(urls.len())));
+                urls.push(format!("{}{code}", crate::links::COPY));
                 rest = &rest[end + n..];
                 continue;
             }
@@ -6151,6 +6153,21 @@ mod tests {
             copies,
             vec![(1, "let x = 1;\n\tlet y = 2;"), (4, "ls -la"), (5, "open")]
         );
+    }
+
+    #[test]
+    fn inline_code_is_hinted_with_its_text() {
+        let r = render_markdown_links("run `ls -la` then ``a `b` c``", 80, &[], &|_| None);
+        // Word-wrapped pieces of one span share its link number.
+        let mut ks: Vec<usize> = r.at.iter().map(|&(_, _, _, k)| k).collect();
+        ks.dedup();
+        let copies: Vec<&str> = ks
+            .iter()
+            .map(|&k| r.urls[k].strip_prefix("copy:").unwrap())
+            .collect();
+        assert_eq!(copies, vec!["ls -la", "a `b` c"]);
+        // The hint sits on its code: "run " is 4 columns.
+        assert_eq!(r.at[0].1, 4);
     }
 
     #[test]
