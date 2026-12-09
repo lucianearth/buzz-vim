@@ -10,7 +10,7 @@ struct AlertsWidgets: WidgetBundle {
 
 /// The Lock Screen card: the whole card in the highest open level's color,
 /// a big glyph and count, the top ask's line and its buttons. Tapping the
-/// card opens the app (the full list).
+/// card opens Buzz Vim, whose tab 0 lists every open ask.
 struct AskActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: AskAttributes.self) { context in

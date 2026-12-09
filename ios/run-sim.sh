@@ -7,18 +7,13 @@
 # BUZZ_VIM_FORCE_PANIC=1 panics in Rust 5 s after launch, to check crash
 # reporting. RELAUNCH=1 skips the build and install and launches again with
 # the same env, attached to the console (the "buzz-vim crash:" lines) until
-# the app exits or ^C. APP=alerts builds and launches Buzz Alerts instead,
-# with the same env: it logs in from BUZZ_VIM_NSEC when the Keychain has no
-# Buzz Vim login (Link.login, simulator only). BUZZ_ALERTS_DEMO=1 (APP=alerts)
-# runs a local Live Activity: hurting, waiting 8 s later, ended 8 s after that.
+# the app exits or ^C. BUZZ_ALERTS_DEMO=1 runs the asks' Live Activity
+# locally (simulator only; simctl push can't start one): hurting, waiting 8 s
+# later, ended 8 s after that (App/AlertsDemo.swift).
 set -euo pipefail
 cd "$(dirname "$0")"
 xcodegen generate --quiet
-case "${APP:-vim}" in
-  vim) scheme=BuzzVim bundle=com.lucianhymer.buzzvim ;;
-  alerts) scheme=BuzzAlerts bundle=com.lucianhymer.buzzalerts ;;
-  *) echo "APP is vim or alerts, not $APP"; exit 1 ;;
-esac
+scheme=BuzzVim bundle=com.lucianhymer.buzzvim
 device=${DEVICE:-"iPhone 17 Pro"}
 udid=$(xcrun simctl list devices available -j | python3 -c '
 import json, sys

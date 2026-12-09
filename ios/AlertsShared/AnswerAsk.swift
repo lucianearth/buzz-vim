@@ -8,7 +8,7 @@ import UIKit
 /// carries its parameters and never links the Rust core.
 ///
 /// It signs as lucian, so like the notification actions
-/// (`.authenticationRequired` in AlertsApp.swift) it answers only from an
+/// (`.authenticationRequired` in App/Alerts.swift) it answers only from an
 /// unlocked phone: iOS 26 asks for the unlock first, and `perform` refuses
 /// while locked on every version (from about 10 s after the lock, when
 /// protected data goes; no public API sees the lock sooner).
@@ -39,7 +39,7 @@ struct AnswerAsk: LiveActivityIntent {
         // NSFileProtectionComplete class keys) goes away about 10 s after the
         // phone locks and comes back only on unlock: that is the lock state.
         guard await MainActor.run(body: { UIApplication.shared.isProtectedDataAvailable }) else {
-            NSLog("buzz-alerts: refused %@ on %@: phone locked", emoji, ask)
+            NSLog("buzz-vim alerts: refused %@ on %@: phone locked", emoji, ask)
             return .result()
         }
         try await Answer.send(ask: ask, emoji: emoji)

@@ -13,8 +13,10 @@
 //!
 //! Asks: each open ask (ask/1, a request note in #control) naming him as
 //! approver is a row by its level, ahead of the rest, until its own close
-//! rule closes it (`control::Board::status`); his posts elsewhere never
-//! clear one.
+//! rule closes it (`control::Board::status`) or the watcher marks it
+//! ask-relayed (he answered an agent's ask in its linked thread: aei
+//! ask-push `needs_lucian`, the Live Activity's list); his posts elsewhere
+//! never clear one.
 
 use std::collections::HashMap;
 
@@ -215,12 +217,14 @@ pub fn top_ask(rows: &[Row]) -> Option<AskLevel> {
 }
 
 /// One row per open ask on `control` that names `op` as an approver (only
-/// those can he close): by level (hurting first), then newest first.
+/// those can he close) and the watcher hasn't marked ask-relayed: by level
+/// (hurting first), then newest first.
 fn ask_rows(control: &Board, op: &str) -> Vec<Row> {
     let mut asks: Vec<(AskLevel, &crate::control::Note)> = control
         .open_requests()
         .into_iter()
         .filter(|n| n.approvers.iter().any(|a| a == op))
+        .filter(|n| !control.relayed(n))
         .filter_map(|n| Some((n.ask_level()?, n)))
         .collect();
     // Newest first already; the sort is stable.
@@ -1187,6 +1191,58 @@ mod tests {
         assert!(w.rows().is_empty());
         let s = w.control.status(w.control.note(&id).unwrap());
         assert_eq!(s.outcome.as_deref(), Some("decline"));
+    }
+
+    /// The watcher's ask-relayed mark in #control (he answered an agent's
+    /// ask in its linked thread) takes the ask off: aei ask-push's
+    /// `needs_lucian`. The same tag from anyone else, with no value, or
+    /// outside #control counts for nothing.
+    #[test]
+    fn an_ask_the_watcher_marked_ask_relayed_is_no_row() {
+        let mut w = World::new();
+        let (bot, watcher) = (w.bot.clone(), w.watcher.clone());
+        let relayed = w.ask(&bot, "hurting", "relayed", NOW - 600);
+        let forged = w.ask(&bot, "hurting", "forged mark", NOW - 590);
+        let bare = w.ask(&bot, "hurting", "bare tag", NOW - 580);
+        let elsewhere = w.ask(&bot, "hurting", "marked elsewhere", NOW - 570);
+        let seat = nostr::PublicKey::from_hex(crate::checklist::DEFAULT_WATCHER).unwrap();
+        // A reply in `root`'s thread in `channel` with `tags`, by `who`, or
+        // as the watcher seat (nothing here checks the signature).
+        let mark = |root: &str, channel: &str, tag: &[&str], as_seat: bool, who: &Keys| {
+            let ev = ctl_event(
+                who,
+                9,
+                "answered in thread",
+                vec![t(&["h", channel]), t(&["e", root, "", "root"]), t(tag)],
+                NOW - 500,
+            );
+            if !as_seat {
+                return ev;
+            }
+            Event::new(
+                ev.id,
+                seat,
+                ev.created_at,
+                ev.kind,
+                ev.tags,
+                ev.content,
+                ev.sig,
+            )
+        };
+        let marks = [
+            mark(&relayed, CTL, &["ask-relayed", "answered"], true, &watcher),
+            mark(&forged, CTL, &["ask-relayed", "answered"], false, &bot),
+            mark(&bare, CTL, &["ask-relayed"], true, &watcher),
+            mark(&elsewhere, CH, &["ask-relayed", "answered"], true, &watcher),
+        ];
+        for m in &marks {
+            w.control.apply(m);
+        }
+        let got: Vec<String> = w.rows().iter().map(|r| r.key.clone()).collect();
+        assert_eq!(
+            got,
+            [&elsewhere, &bare, &forged].map(|id| format!("ask:{id}"))
+        );
     }
 
     /// Every malformed ask is no row; a well-formed one beside them is.

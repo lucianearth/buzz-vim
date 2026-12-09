@@ -148,6 +148,28 @@ launch or foreground: the gateway forgets the relay key, and no new lease goes o
 is live the app posts no local notification for a watcher row with its ping out, so nothing comes twice;
 a watcher row without a ping still gets one. It needs a relay that advertises `buzz-push-v1` in its NIP-11.
 
+Asks also come to the phone from aei's own sender (`host/ask-push.py` on infra-box, its own APNs key, topic
+`com.lucianhymer.buzzvim`), the alert half that used to be the separate Buzz Alerts app (folded in
+2026-12-09):
+- A Live Activity and Dynamic Island (`ios/AlertsWidget`, the `AlertsWidget` extension) in the color of
+  the highest open ask level, with the top ask and its go/decline buttons. The buttons (`AnswerAsk`,
+  `ios/AlertsShared`) react as you with the ask's declared emoji, from an unlocked phone only: iOS 26 asks
+  for the unlock, and the app refuses while protected data is gone. The sender starts it with
+  push-to-start and updates it on the activity's own token (topic
+  `com.lucianhymer.buzzvim.push-type.liveactivity`).
+- Time Sensitive alerts for hurting asks (category `ASK`: 👍 Go and 👎 Decline need the unlock, Open
+  opens the ask's note in #control). They carry `ask`, `actions` and `push_id`; that is how the
+  notification extension tells them from the gateway's content-free wakes. For these it changes nothing
+  and posts the delivery receipt.
+- The app posts its tokens (APNs device token, push-to-start, the live activity's) and the extension its
+  receipts as `json alert-app` messages in #buzz-alerts-app (`ALERT_APP_CHANNEL` in `ios/project.yml`,
+  the sender's `ASK_PUSH_CHANNEL`), signed by the logged-in key. The device token is the same one enrolled
+  with the gateway; both senders push to it.
+- The open asks are the Control chip's open requests; an ask the watcher marked `ask-relayed` (you
+  answered an agent's ask in its thread) no longer flags (`needs.rs`, the sender's `needs_lucian`).
+`ios/run-sim.sh` with `BUZZ_ALERTS_DEMO=1` runs the Live Activity locally on the simulator (hurting,
+then waiting, then ended, 8 s apart): `simctl push` can't start one.
+
 ## Operator loop settings
 
 In `buzz-vim/config.json` (or the env var):
