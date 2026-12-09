@@ -11,8 +11,9 @@ settings:
     SWIFT_VERSION: "5.0"
     # Buzz Alerts: ask-push's ASK_PUSH_CHANNEL, the private channel the app and
     # its notification extension post tokens and receipts in (members: lucian
-    # and the infra-box watcher). Empty: nothing is posted, the app says so.
-    ALERT_APP_CHANNEL: ""
+    # and the infra-box watcher): #buzz-alerts-app. Empty: nothing is posted,
+    # the app says so.
+    ALERT_APP_CHANNEL: "a14ad352-6b44-4af1-94e0-765a00167c47"
     CODE_SIGN_STYLE: Automatic
 targets:
   BuzzVim:
