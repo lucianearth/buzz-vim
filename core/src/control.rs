@@ -11,7 +11,8 @@
 //!
 //! The relay can't filter on the multi-letter tags, so the client reads
 //! `kinds:[9]` + `#h` + `since` and sorts it out here. One note per topic,
-//! day and source counts: the newest. A day without a note is a gap.
+//! day and source counts: the newest. Each ask counts on its own. A day
+//! without a note is a gap.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -402,14 +403,17 @@ impl Board {
     }
 
     /// Notes that count: per (topic, day, source) the newest by created_at
-    /// (then id). Notes without a day or source don't count.
+    /// (then id). Notes without a day or source don't count. Every
+    /// well-formed ask counts on its own ([`Note::is_ask`]): several asks
+    /// from one source on one day are separate asks, not a day's note.
     pub fn latest(&self) -> Vec<&Note> {
-        let mut best: HashMap<(&str, &str, &str), &Note> = HashMap::new();
+        let mut best: HashMap<(&str, &str, &str, Option<&str>), &Note> = HashMap::new();
         for n in self.notes.values() {
             let (Some(d), Some(s)) = (n.day.as_deref(), n.source.as_deref()) else {
                 continue;
             };
-            let k = (n.topic.as_str(), d, s);
+            let one = n.is_ask().then_some(n.id.as_str());
+            let k = (n.topic.as_str(), d, s, one);
             match best.get(&k) {
                 Some(b) if (b.created_at, &b.id) >= (n.created_at, &n.id) => {}
                 _ => {
@@ -447,14 +451,20 @@ impl Board {
             .collect()
     }
 
-    /// A topic's notes, newest day first, then by source.
+    /// A topic's notes, newest day first, then by source, then newest
+    /// written (asks share a day and source).
     pub fn days(&self, topic: &str) -> Vec<&Note> {
         let mut v: Vec<&Note> = self
             .latest()
             .into_iter()
             .filter(|n| n.topic == topic)
             .collect();
-        v.sort_by(|a, b| b.day.cmp(&a.day).then_with(|| a.source.cmp(&b.source)));
+        v.sort_by(|a, b| {
+            b.day
+                .cmp(&a.day)
+                .then_with(|| a.source.cmp(&b.source))
+                .then_with(|| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)))
+        });
         v
     }
 
@@ -1280,8 +1290,13 @@ impl Board {
                     .copied()
                     .filter(|n| n.day == latest_day)
                     .collect();
-                newest.sort_by(|a, b| a.source.cmp(&b.source));
-                // The worst note speaks for the day; the first source on a tie.
+                newest.sort_by(|a, b| {
+                    a.source
+                        .cmp(&b.source)
+                        .then_with(|| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)))
+                });
+                // The worst note speaks for the day; the first source on a
+                // tie, then the newest written (asks share a day and source).
                 let worst = newest
                     .iter()
                     .copied()
@@ -1894,8 +1909,7 @@ mod tests {
         );
     }
 
-    /// Several asks from one source on one day each count on the first
-    /// screen (`latest` keeps one note per topic, day and source).
+    /// A well-formed ask's details.
     fn ask_details() -> Value {
         json!({"level": "waiting", "what": "x", "do": "say go", "cost": "the lane waits",
             "channel": "c", "link": "buzz://message?channel=c"})
@@ -1904,7 +1918,8 @@ mod tests {
     /// An ask note by `keys` naming `op`, with details `d`, declaring go 👍
     /// and decline 👎 when `actions`.
     fn ask_ev(keys: &Keys, op: &str, d: &Value, actions: bool, at: u64) -> Event {
-        let content = format!("Waiting on you: x\n\n{DETAILS_FENCE}\n{d:#}\n```");
+        let what = d["what"].as_str().unwrap_or("x");
+        let content = format!("Waiting on you: {what}\n\n{DETAILS_FENCE}\n{d:#}\n```");
         let mut tags: Vec<&[&str]> = vec![
             &["h", CH],
             &[TAG_TOPIC, ASK_TOPIC],
@@ -2103,6 +2118,55 @@ mod tests {
             40,
         ));
         assert_eq!(b.topics()[0].open, 2);
+    }
+
+    #[test]
+    fn every_ask_gets_its_own_row_on_the_topic_page() {
+        // lucian 12-08: 13 open asks from source taskbot over two days, and
+        // the topic page listed 2 (one per day and source).
+        let (bot, lucian) = (Keys::generate(), Keys::generate());
+        let op = lucian.public_key().to_hex();
+        let mut b = Board::new(CH);
+        let asks: Vec<Event> = (1..=3)
+            .map(|i| {
+                let mut d = ask_details();
+                d["what"] = json!(format!("ask {i}"));
+                ask_ev(&bot, &op, &d, true, i * 10)
+            })
+            .collect();
+        for e in &asks {
+            b.apply(e);
+        }
+        // Daily notes keep one per day and source: the newer replaces.
+        b.apply(&note(&bot, "2026-12-07", "build-box", 5, &details(1), &[]));
+        b.apply(&note(&bot, "2026-12-07", "build-box", 6, &details(2), &[]));
+        let ids = |t: &str| -> Vec<String> { b.days(t).iter().map(|n| n.id.clone()).collect() };
+        let newest_first: Vec<String> = asks.iter().rev().map(|e| e.id.to_hex()).collect();
+        assert_eq!(ids(ASK_TOPIC), newest_first);
+        assert_eq!(ids("hooks").len(), 1);
+        let open = b
+            .topics()
+            .iter()
+            .find(|r| r.topic == ASK_TOPIC)
+            .unwrap()
+            .open;
+        // All three are open, so the count matches the rows (a closed ask
+        // keeps its row and leaves the count).
+        assert_eq!(open, ids(ASK_TOPIC).len());
+        // The newest of equally bad asks speaks for the tile, every time.
+        for _ in 0..8 {
+            let tiles = b.tiles("2026-12-07");
+            let tile = tiles.iter().find(|t| t.topic == ASK_TOPIC).unwrap();
+            assert_eq!(
+                (tile.open, tile.line.as_str()),
+                (3, "Waiting on you: ask 3")
+            );
+        }
+        // A malformed ask is an ordinary note: it still keeps one per day.
+        let bad = json!({"level": "loud"});
+        b.apply(&ask_ev(&bot, &op, &bad, true, 40));
+        b.apply(&ask_ev(&bot, &op, &bad, true, 50));
+        assert_eq!(b.days(ASK_TOPIC).len(), 4);
     }
 
     #[test]
