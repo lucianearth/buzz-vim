@@ -20,7 +20,8 @@ final class NotificationService: UNNotificationServiceExtension {
                              withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
         handler = contentHandler
         content = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
-        if request.content.userInfo["ask"] != nil {
+        // The same test as the app's (`Alerts.ask`): an event id in `ask`.
+        if let ask = request.content.userInfo["ask"] as? String, AlertLink.isEventId(ask) {
             return askAlert(request.content.userInfo)
         }
         content.title = "Buzz Vim"

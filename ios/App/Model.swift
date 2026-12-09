@@ -135,6 +135,9 @@ final class Model {
         UserDefaults.standard.removeObject(forKey: "tabOrder")
         UserDefaults.standard.removeObject(forKey: "threads")
         UserDefaults.standard.removeObject(forKey: "agentContext")
+        // The next login posts ask-push its tokens again (Tokens), signed by
+        // whoever that is.
+        UserDefaults.standard.removeObject(forKey: "tokens.sent")
         drafts = [:]
         sticky = [:]
         // Unsent text belongs to this account; the next one mustn't get it.
