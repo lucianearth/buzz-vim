@@ -34,6 +34,7 @@ use nostr::{Event, EventId, Keys, Tag};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
+mod alerts;
 mod control;
 mod crash;
 mod pairing;
