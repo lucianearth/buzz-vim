@@ -1,7 +1,8 @@
 //! The alert app's Rust half (Buzz Alerts, ios/Alerts): one-shot calls over
 //! HTTP with no `Client` and no sync, so the app, its Live Activity buttons
 //! and its notification extension each do one small thing and stop.
-//! - `alert_asks`: the open asks in #control, most urgent first.
+//! - `alert_asks`: the open asks in #control still lucian's, most urgent
+//!   first.
 //! - `alert_react`: answer an ask (its declared emoji as a reaction).
 //! - `alert_post`: a message in a channel (the app's tokens and receipts for
 //!   aei's host/ask-push.py, in the channel the sender reads).
@@ -68,12 +69,14 @@ fn row(n: &Note, level: AskLevel) -> AlertAsk {
     }
 }
 
-/// The board's open asks, most urgent level first, then oldest first (the
-/// order aei's ask-watch and ask-push rank them in).
+/// The board's open asks still lucian's, most urgent level first, then
+/// oldest first: aei ask-push's `needs_lucian` (the Lock Screen card's list),
+/// which drops an ask the watcher marked ask-relayed, and its order.
 fn open_asks(board: &Board) -> Vec<AlertAsk> {
     let mut v: Vec<(AskLevel, AlertAsk)> = board
         .open_requests()
         .into_iter()
+        .filter(|n| !board.relayed(n))
         .filter_map(|n| n.ask_level().map(|l| (l, row(n, l))))
         .collect();
     v.sort_by(|(la, a), (lb, b)| (lb, a.at, &a.id).cmp(&(la, b.at, &b.id)));
@@ -167,6 +170,65 @@ mod tests {
             .custom_created_at(nostr::Timestamp::from(at))
             .sign_with_keys(keys)
             .unwrap()
+    }
+
+    /// A kind-9 reply in `root`'s thread in `channel` with `tags`, signed as
+    /// the watcher seat (the board matches the pubkey, not the signature).
+    fn watcher_reply(root: &nostr::Event, channel: &str, tags: &[&[&str]]) -> nostr::Event {
+        let root = root.id.to_hex();
+        let (h, e) = (["h", channel], ["e", root.as_str(), "", "root"]);
+        let mut all: Vec<&[&str]> = vec![&h, &e];
+        all.extend_from_slice(tags);
+        let ev = EventBuilder::new(Kind::Custom(9), "answered in thread")
+            .tags(all.iter().map(|t| Tag::parse(t.to_vec()).unwrap()))
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let watcher =
+            nostr::PublicKey::from_hex(buzz_vim_core::checklist::DEFAULT_WATCHER).unwrap();
+        nostr::Event::new(
+            ev.id,
+            watcher,
+            ev.created_at,
+            ev.kind,
+            ev.tags,
+            ev.content,
+            ev.sig,
+        )
+    }
+
+    #[test]
+    fn open_asks_drop_ones_the_watcher_marked_ask_relayed_in_control() {
+        let (bot, lucian) = (Keys::generate(), Keys::generate());
+        let op = lucian.public_key().to_hex();
+        let relayed = ask(&bot, &op, "hurting", "relayed", 10);
+        let forged = ask(&bot, &op, "hurting", "forged mark", 11);
+        let bare = ask(&bot, &op, "hurting", "bare tag", 12);
+        let elsewhere = ask(&bot, &op, "hurting", "marked elsewhere", 13);
+        let other_ch = "00000000-0000-4000-8000-000000000000";
+        let marks = [
+            // aei ask-watch's mark: the watcher's reply in #control.
+            watcher_reply(&relayed, CH, &[&["ask-relayed", "answered"]]),
+            // The same tag from anyone else, with no value, or posted
+            // outside #control counts for nothing.
+            {
+                let w = watcher_reply(&forged, CH, &[&["ask-relayed", "answered"]]);
+                EventBuilder::new(w.kind, w.content.clone())
+                    .tags(w.tags.iter().cloned())
+                    .sign_with_keys(&bot)
+                    .unwrap()
+            },
+            watcher_reply(&bare, CH, &[&["ask-relayed"]]),
+            watcher_reply(&elsewhere, other_ch, &[&["ask-relayed", "answered"]]),
+        ];
+        let mut b = Board::new(CH);
+        for e in [&relayed, &forged, &bare, &elsewhere]
+            .into_iter()
+            .chain(&marks)
+        {
+            b.apply(e);
+        }
+        let whats: Vec<String> = open_asks(&b).into_iter().map(|a| a.what).collect();
+        assert_eq!(whats, ["forged mark", "bare tag", "marked elsewhere"]);
     }
 
     #[test]
