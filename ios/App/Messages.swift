@@ -17,9 +17,6 @@ struct ChannelView: View {
     @State private var viewer: Viewer?
     /// The row at the bottom of the screen, kept there as rows are measured.
     @State private var position = ScrollPosition(idType: String.self)
-    /// Put on its last row once: a pager page comes back into range with
-    /// its place kept, and onAppear runs again.
-    @State private var opened = false
 
     var body: some View {
         let _ = model.version
@@ -76,27 +73,9 @@ struct ChannelView: View {
         // height that is a guess until every row is measured. On
         // #control, with its tall rows, the guess is off by screens. The
         // row at the bottom of the screen holds the place instead, and
-        // the box changing height is handled by StayDown.
-        .scrollPosition($position, anchor: .bottom)
-        .scrollDismissesKeyboard(.interactively)
-        .onScrollGeometryChange(for: Edges.self, of: Edges.init) { _, now in edges = now }
-        .modifier(StayDown(name: channel, fling: fling, rows: !tl.messages.isEmpty, watch: !covered) {
-            jump(RowJump.last(tl), .bottom, again: false)
-        } heal: { to in
-            switch to {
-            case .kept: jump(position.viewID(type: String.self) ?? RowJump.last(tl), .bottom)
-            case .first: jump(RowJump.first(tl), .top)
-            case .last: jump(RowJump.last(tl), .bottom)
-            }
-        })
-        .onAppear {
-            guard !opened else { return }
-            opened = true
-            jump(RowJump.last(tl), .bottom, again: false)
-        }
-        .onChange(of: tl.messages.last?.id) { old, _ in
-            RowJump.follow(tl, old: old, atBottom: edges.bottom, position: $position, fling: fling)
-        }
+        // the box changing height is handled by StayDown (in RowScroll).
+        .modifier(RowScroll(name: channel, tl: tl, position: $position, edges: $edges, fling: fling,
+                            watch: !covered))
         // Older messages came in above while you were up there: keep
         // the row that was on top, instead of landing on the oldest one
         // loaded. At the bottom (a page loading as the channel opens)
@@ -104,27 +83,17 @@ struct ChannelView: View {
         .onChange(of: tl.messages.first?.id) { old, _ in
             guard !edges.bottom, let old, tl.messages.contains(where: { $0.id == old }) else { return }
             // Not back to the spinner by a re-scroll of ↑ still pending.
-            jump(old, .top, again: false)
+            RowJump.to(old, anchor: .top, position: $position, fling: fling, again: false)
         }
         // The bell key landed here: that message at the top.
         .onChange(of: model.scrollTarget?.id) { _, _ in scrollToTarget() }
         .onAppear { scrollToTarget() }
-        .overlay(alignment: .bottomTrailing) {
-            EdgeButtons(edges: edges) { top in
-                jump(top ? RowJump.first(tl) : RowJump.last(tl), top ? .top : .bottom)
-            }
-        }
         .overlay(alignment: .bottomLeading) { BellButton() }
         .overlay(alignment: .bottom) { JumpChip() }
         .safeAreaInset(edge: .bottom) {
             ComposeBar(client: client, channel: channel, root: nil, hint: "write…")
         }
         .modifier(Covers(client: client, full: $full, viewer: $viewer))
-    }
-
-    private func jump(_ id: String?, _ anchor: UnitPoint, again: Bool = true) {
-        guard let id else { return }
-        RowJump.to(id, anchor: anchor, position: $position, fling: fling, again: again)
     }
 
     private func scrollToTarget() {
@@ -221,6 +190,66 @@ struct Edges: Equatable {
     init(_ g: ScrollGeometry) {
         top = g.visibleRect.minY <= 80
         bottom = g.visibleRect.maxY >= g.contentSize.height - 80
+    }
+}
+
+/// The scroll wiring a channel and a thread share, so a fix to it lands
+/// once: the row-id scroll position, the list's edges, StayDown (stay at
+/// the bottom, heal a blank list), opening on the last row once, following
+/// a new last row, and ↑/↓ by row id (EdgeButtons).
+struct RowScroll: ViewModifier {
+    let name: String
+    let tl: Timeline
+    @Binding var position: ScrollPosition
+    @Binding var edges: Edges
+    let fling: Fling
+    /// Where the scroll position holds the list: its bottom row, or the
+    /// top one (a thread opened on a reply by the bell key).
+    var held: UnitPoint = .bottom
+    /// Open on the last row, follow new ones and stay down. Not for a
+    /// thread the bell key opened on a reply: it stays on that reply.
+    var follow = true
+    /// Heal it: false while it is hidden under a thread.
+    var watch = true
+    /// Put on its last row once: a pager page comes back into range with
+    /// its place kept, and onAppear runs again.
+    @State private var opened = false
+
+    func body(content: Content) -> some View {
+        content
+            .scrollPosition($position, anchor: held)
+            .scrollDismissesKeyboard(.interactively)
+            .onScrollGeometryChange(for: Edges.self, of: Edges.init) { _, now in edges = now }
+            .modifier(StayDown(name: name, fling: fling, on: follow, rows: !tl.messages.isEmpty, watch: watch) {
+                jump(RowJump.last(tl), .bottom, again: false)
+            } heal: { to in
+                switch to {
+                case .kept: jump(position.viewID(type: String.self) ?? RowJump.last(tl), held)
+                case .first: jump(RowJump.first(tl), .top)
+                case .last: jump(RowJump.last(tl), .bottom)
+                }
+            })
+            .onAppear {
+                guard !opened, follow else { return }
+                opened = true
+                jump(RowJump.last(tl), .bottom, again: false)
+            }
+            .onChange(of: tl.messages.last?.id) { old, _ in
+                guard follow else { return }
+                RowJump.follow(tl, old: old, atBottom: edges.bottom, position: $position, fling: fling)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                // By id, not by edge: the edges are where the guessed
+                // content height ends.
+                EdgeButtons(edges: edges) { top in
+                    jump(top ? RowJump.first(tl) : RowJump.last(tl), top ? .top : .bottom)
+                }
+            }
+    }
+
+    private func jump(_ id: String?, _ anchor: UnitPoint, again: Bool = true) {
+        guard let id else { return }
+        RowJump.to(id, anchor: anchor, position: $position, fling: fling, again: again)
     }
 }
 
