@@ -343,6 +343,9 @@ struct Home: View {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         withAnimation(.easeOut(duration: 0.2)) { threads[channel] = r }
         UserDefaults.standard.set(threads.mapValues(\.root), forKey: "threads")
+        // Only show() changes `threads`: keep the crumb's " › thread" in
+        // step, or the next settle() logs a false "tab restored".
+        Crash.shared.tab = crumbTab(selected, client.tabs())
     }
 
     private static func savedThreads() -> [String: Route] {
