@@ -668,14 +668,6 @@ fn details_pretty(n: &Note) -> Option<String> {
     }
 }
 
-/// Pretty JSON as the note page draws it, and whether that was cut.
-fn details_view(json: String) -> (String, bool) {
-    match crate::clip_code(&json, crate::MESSAGE_CHARS) {
-        (shown, true) => (shown, true),
-        (_, false) => (json, false),
-    }
-}
-
 pub(crate) fn note(
     board: &Board,
     n: &Note,
@@ -693,10 +685,11 @@ pub(crate) fn note(
     } else {
         (vec![], vec![])
     };
-    let (details_json, details_shortened) = match details_pretty(n).map(details_view) {
-        Some((shown, cut)) => (Some(shown), cut),
-        None => (None, false),
-    };
+    let (details_json, details_shortened) =
+        match details_pretty(n).map(|j| crate::clip_code(&j, crate::MESSAGE_CHARS)) {
+            Some((shown, cut)) => (Some(shown), cut),
+            None => (None, false),
+        };
     ControlNote {
         id: n.id.clone(),
         topic: n.topic.clone(),
@@ -925,27 +918,6 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A `control-details` fence of 300 lines of 1400 columns (as in
-    /// #control on 2026-12-08) drew whole on the note page; now it draws
-    /// what a message's code block may, and the whole text rides along.
-    #[test]
-    fn huge_details_draw_a_bounded_block() {
-        let rows: Vec<Value> = (0..300)
-            .map(|i| serde_json::json!({ "i": i, "k": "x".repeat(1400) }))
-            .collect();
-        let json = serde_json::to_string_pretty(&Value::Array(rows)).unwrap();
-        let (shown, cut) = details_view(json.clone());
-        assert!(cut);
-        assert!(shown.lines().count() <= crate::CODE_LINES + 1);
-        assert!(
-            shown
-                .lines()
-                .all(|l| l.chars().count() <= crate::CODE_COLS + 1)
-        );
-        let small = "{\n  \"held_n\": 1\n}";
-        assert_eq!(details_view(small.into()), (small.to_string(), false));
-    }
 
     /// The note page carries only the cut block and a flag; the whole
     /// details come from `control_details_full`'s lookup, on the tap.
@@ -1355,6 +1327,11 @@ mod tests {
             }]
         );
         assert!(r.details_json.as_deref().unwrap().contains("\"held_n\": 1"));
+        // Uncut, the page draws the pretty JSON byte for byte.
+        assert_eq!(
+            r.details_json,
+            details_pretty(b.note(&req.id.to_hex()).unwrap())
+        );
         assert!(!r.details_shortened);
         assert!(r.charts.is_empty() && r.gauges.is_empty() && r.tables.is_empty());
         assert_eq!(
