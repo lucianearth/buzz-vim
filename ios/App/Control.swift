@@ -746,7 +746,7 @@ private struct NotePage: View {
     @Environment(Model.self) private var model
     @Environment(\.theme) private var theme
     /// The whole details JSON, while its sheet is up.
-    @State private var full: String?
+    @State private var full: FullOf?
 
     var body: some View {
         let _ = model.version
@@ -767,12 +767,7 @@ private struct NotePage: View {
                 }
             }
         }
-        .sheet(isPresented: Binding(get: { full != nil }, set: { if !$0 { full = nil } })) {
-            FullText(text: full ?? "")
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-                .modifier(Themed())
-        }
+        .modifier(FullSheet(full: $full))
     }
 
     private func content(_ n: ControlNote) -> some View {
@@ -827,11 +822,7 @@ private struct NotePage: View {
                 // Cut like a message's code block: drawn whole, a
                 // control-details fence took gigabytes.
                 if let all = n.detailsFull {
-                    Text("shortened · show all")
-                        .font(.small)
-                        .foregroundStyle(theme.accent)
-                        .accessibilityAddTraits(.isButton)
-                        .onTapGesture { full = all }
+                    ShowAll { full = FullOf(id: n.id, text: all) }
                 }
             }
             if let e = n.detailsError {

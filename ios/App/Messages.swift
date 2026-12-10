@@ -623,11 +623,7 @@ struct MessageRow: View, Equatable {
                 // Rust cut a long message short (ffi `clip`): drawn whole,
                 // one tab of them took gigabytes.
                 if m.shortened {
-                    Text("shortened · show all")
-                        .font(.small)
-                        .foregroundStyle(theme.accent)
-                        .accessibilityAddTraits(.isButton)
-                        .onTapGesture { showFull(m.id) }
+                    ShowAll { showFull(m.id) }
                 }
                 let images = m.media.filter { $0.mime.hasPrefix("image/") || $0.mime.isEmpty }
                 ForEach(Array(images.enumerated()), id: \.offset) { i, x in
@@ -682,15 +678,51 @@ struct MessageRow: View, Equatable {
     }
 }
 
-/// A message, whole, for the "show all" sheet: its text fetched once, on
-/// the tap (the list doesn't carry it), not on every redraw of the sheet.
+/// Something shortened, whole, for the "show all" sheet (FullSheet): its
+/// text fetched once, on the tap (the list or page doesn't carry it), not
+/// on every redraw of the sheet.
 struct FullOf: Identifiable {
     let id: String
     let text: String
 
+    /// A message (ffi `Message::shortened`).
     init(_ client: Client, channel: String, id: String) {
         self.id = id
         text = client.fullText(channel: channel, id: id) ?? ""
+    }
+
+    init(id: String, text: String) {
+        self.id = id
+        self.text = text
+    }
+}
+
+/// Under something Rust cut short (a message, a control note's details):
+/// the tap that opens it whole.
+struct ShowAll: View {
+    let tap: () -> Void
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        Text("shortened · show all")
+            .font(.small)
+            .foregroundStyle(theme.accent)
+            .accessibilityAddTraits(.isButton)
+            .onTapGesture(perform: tap)
+    }
+}
+
+/// The "show all" sheet: a FullOf, whole, in a FullText.
+struct FullSheet: ViewModifier {
+    @Binding var full: FullOf?
+
+    func body(content: Content) -> some View {
+        content.sheet(item: $full) { f in
+            FullText(text: f.text)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .modifier(Themed())
+        }
     }
 }
 
@@ -708,12 +740,7 @@ struct Covers: ViewModifier {
             .fullScreenCover(item: $viewer) { v in
                 ImagePager(client: client, viewer: v)
             }
-            .sheet(item: $full) { f in
-                FullText(text: f.text)
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
-                    .modifier(Themed())
-            }
+            .modifier(FullSheet(full: $full))
     }
 }
 
