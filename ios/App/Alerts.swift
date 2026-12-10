@@ -94,7 +94,7 @@ final class Tokens {
     private var dirty = false
     private var background = UIBackgroundTaskIdentifier.invalid
     /// A foreground asked for a post even if nothing changed; kept until a
-    /// post goes out (it waits while the kept activity has no token yet).
+    /// post goes out (it waits until `activity` is the kept one: see `current`).
     private var fresh = false
     /// The last successful post: a foreground within a minute of it posts nothing.
     private var lastPost = Date.distantPast
@@ -234,6 +234,15 @@ final class Tokens {
         report()
     }
 
+    /// Whether `activity` is the newest live activity, or nil with none live:
+    /// only then may an unchanged state be posted again. Not while the kept
+    /// one's token is still on its way (a launch, a push-to-start just made
+    /// it): `activity` is then an older card or none, which the sender would
+    /// take as no card live and start another.
+    private func current() -> Bool {
+        newest(Activity<AskAttributes>.activities.filter(Self.live))?.id == (activity?["id"] as? String)
+    }
+
     private func snapshot() -> (object: [String: Any], key: String) {
         var o: [String: Any] = ["type": "tokens", "activity": activity.map { $0 as Any } ?? NSNull()]
         if let device { o["device"] = device }
@@ -262,7 +271,7 @@ final class Tokens {
                     fresh = false   // a post this recent is fresh enough
                 }
                 let changed = key != UserDefaults.standard.string(forKey: sentKey)
-                if changed || fresh {
+                if changed || (fresh && current()) {
                     if (try? await AlertLink.post(o)) != nil {
                         UserDefaults.standard.set(key, forKey: sentKey)
                         lastPost = Date()
