@@ -821,8 +821,8 @@ private struct NotePage: View {
                 CodeBlock(lang: "json", code: json)
                 // Cut like a message's code block: drawn whole, a
                 // control-details fence took gigabytes.
-                if let all = n.detailsFull {
-                    ShowAll { full = FullOf(id: n.id, text: all) }
+                if n.detailsShortened {
+                    ShowAll { full = FullOf(id: n.id, text: client.controlDetailsFull(id: n.id) ?? "") }
                 }
             }
             if let e = n.detailsError {
