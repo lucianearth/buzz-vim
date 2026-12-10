@@ -62,9 +62,15 @@ enum Alerts {
 }
 
 /// Reports the tokens ask-push needs (device, push-to-start, the live
-/// activity's) in the app channel, whenever any of them changes. One post at
-/// a time, at least a second apart, so the newest message (the sender keeps
+/// activity's) in the app channel, whenever any of them changes, and again
+/// on every foreground even when unchanged (at most once a minute). One post
+/// at a time, at least a second apart, so the newest message (the sender keeps
 /// only that one, by its created_at in seconds) is always the latest state.
+///
+/// The foreground post is how opening the app releases ask-push's start gate:
+/// after a push-to-start the sender starts no other until the app reports the
+/// activity, or reports none at least 120 s after the start. When iOS made no
+/// card, nothing changes here, so without it no message ever came.
 ///
 /// Keeps exactly one Live Activity: when a second one appears (a push-to-start
 /// while one was live, or strays left from before), the older ones are ended
@@ -87,6 +93,12 @@ final class Tokens {
     private var posting = false
     private var dirty = false
     private var background = UIBackgroundTaskIdentifier.invalid
+    /// A foreground asked for a post even if nothing changed; kept until a
+    /// post goes out (it waits while the kept activity has no token yet).
+    private var fresh = false
+    /// The last successful post: a foreground within a minute of it posts nothing.
+    private var lastPost = Date.distantPast
+    private let freshEvery: TimeInterval = 60
     private let sentKey = "tokens.sent"
     private let seenKey = "tokens.seen"
 
@@ -99,6 +111,13 @@ final class Tokens {
             activity = o["activity"] as? [String: Any]
         }
         seen = UserDefaults.standard.dictionary(forKey: seenKey) as? [String: Double] ?? [:]
+        // Every foreground, the cold launch included (start runs in a Task, so
+        // the first activation may already have happened).
+        _ = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                                                   object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { Tokens.shared.foreground() }
+        }
+        if UIApplication.shared.applicationState == .active { foreground() }
         Task {
             for await data in Activity<AskAttributes>.pushToStartTokenUpdates {
                 pushToStart = AlertLink.hex(data)
@@ -124,6 +143,17 @@ final class Tokens {
     func set(device: Data) {
         self.device = AlertLink.hex(device)
         report()
+    }
+
+    /// The app came to the foreground: post the current tokens, changed or
+    /// not. The kept activity if one is live (once its token is known; never
+    /// "none" while a card is live), else none.
+    func foreground() {
+        fresh = true
+        Task {
+            await keepOne()
+            refresh()
+        }
     }
 
     nonisolated private static func live(_ a: Activity<AskAttributes>) -> Bool {
@@ -213,9 +243,10 @@ final class Tokens {
         return (o, key)
     }
 
-    /// Post the tokens when they differ from the last ones posted; a change
-    /// during a post is posted after it. Runs as a background task, so a
-    /// background wake (a push-to-start) finishes its post.
+    /// Post the tokens when they differ from the last ones posted, or when a
+    /// foreground asked and the last post is a minute old; a change during a
+    /// post is posted after it. Runs as a background task, so a background
+    /// wake (a push-to-start) finishes its post.
     private func report() {
         guard !posting else { dirty = true; return }
         posting = true
@@ -227,8 +258,17 @@ final class Tokens {
                 dirty = false
                 try? await Task.sleep(for: .seconds(1.1))   // gather the burst at launch; one post per second
                 let (o, key) = snapshot()
-                if key != UserDefaults.standard.string(forKey: sentKey), (try? await AlertLink.post(o)) != nil {
-                    UserDefaults.standard.set(key, forKey: sentKey)
+                if fresh, Date().timeIntervalSince(lastPost) < freshEvery {
+                    fresh = false   // a post this recent is fresh enough
+                }
+                let changed = key != UserDefaults.standard.string(forKey: sentKey)
+                if changed || fresh {
+                    if (try? await AlertLink.post(o)) != nil {
+                        UserDefaults.standard.set(key, forKey: sentKey)
+                        lastPost = Date()
+                        NSLog("buzz-vim alerts: posted tokens (%@)", changed ? "changed" : "foreground")
+                        fresh = false
+                    }
                 }
             } while dirty
             posting = false
