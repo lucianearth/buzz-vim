@@ -192,14 +192,13 @@ final class Tokens {
         let keep = newest(Activity<AskAttributes>.activities.filter(Self.live))
         if let a = keep, let token = tokens[a.id] {
             activity = ["id": a.id, "token": token, "started_at": Int(seen[a.id] ?? Date().timeIntervalSince1970)]
-        } else if let a = keep, activity?["id"] as? String == a.id {
-            // The one last reported, its token not delivered again yet (a
-            // launch): keep the report rather than post none for a moment.
+        } else if keep != nil {
+            // The newest has no token yet (a push-to-start just made it, or a
+            // launch before it is delivered again): post nothing until it
+            // arrives. A "none" while a card is live would make the sender
+            // start another one.
+            return
         } else {
-            // None live, or the newest has no token yet (a push-to-start just
-            // made it). The sender takes a "none" posted within 2 minutes of
-            // its start as not yet reported (ask-push START_GRACE), and this
-            // is posted again with the token as soon as it arrives.
             activity = nil
         }
         report()
