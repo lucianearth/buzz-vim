@@ -8,8 +8,8 @@
 # reporting. RELAUNCH=1 skips the build and install and launches again with
 # the same env, attached to the console (the "buzz-vim crash:" lines) until
 # the app exits or ^C. BUZZ_ALERTS_DEMO=1 runs the asks' Live Activity
-# locally (simulator only; simctl push can't start one): hurting, waiting 30 s
-# later, ended 30 s after that (App/AlertsDemo.swift).
+# locally (simulator only; simctl push can't start one): a stray that the app
+# ends (one card left), hurting, waiting 30 s later, ended 30 s after that (App/AlertsDemo.swift).
 set -euo pipefail
 cd "$(dirname "$0")"
 xcodegen generate --quiet

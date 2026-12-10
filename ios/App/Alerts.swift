@@ -65,16 +65,30 @@ enum Alerts {
 /// activity's) in the app channel, whenever any of them changes. One post at
 /// a time, at least a second apart, so the newest message (the sender keeps
 /// only that one, by its created_at in seconds) is always the latest state.
+///
+/// Keeps exactly one Live Activity: when a second one appears (a push-to-start
+/// while one was live, or strays left from before), the older ones are ended
+/// at once and the newest is the one reported. Each post runs as a background
+/// task: a push-to-start wakes the app only briefly, and a post suspended
+/// half-way blocked every later report until the app was next opened
+/// (build 54: ask-push heard of no activity for two hours and started four).
 @MainActor
 final class Tokens {
     static let shared = Tokens()
     private var device: String?
     private var pushToStart: String?
     private var activity: [String: Any]?
+    /// Activity id -> its push token, for the activities seen live.
+    private var tokens: [String: String] = [:]
+    /// Activity id -> when this app first saw it (unix seconds), kept across
+    /// launches: the newest is the one kept, and its time is `started_at`.
+    private var seen: [String: Double] = [:]
     private var watched = Set<String>()
     private var posting = false
     private var dirty = false
+    private var background = UIBackgroundTaskIdentifier.invalid
     private let sentKey = "tokens.sent"
+    private let seenKey = "tokens.seen"
 
     func start() {
         // Start from what was last posted, so a launch never posts a partial set.
@@ -84,6 +98,7 @@ final class Tokens {
             pushToStart = o["push_to_start"] as? String
             activity = o["activity"] as? [String: Any]
         }
+        seen = UserDefaults.standard.dictionary(forKey: seenKey) as? [String: Double] ?? [:]
         Task {
             for await data in Activity<AskAttributes>.pushToStartTokenUpdates {
                 pushToStart = AlertLink.hex(data)
@@ -91,14 +106,16 @@ final class Tokens {
             }
         }
         Task {
-            let live = Activity<AskAttributes>.activities
-            // Ended or dismissed while the app was not running: say so.
-            if let id = activity?["id"] as? String, !live.contains(where: { $0.id == id }) {
-                activity = nil
-                report()
+            // Strays from before this launch go first; then the one kept is
+            // reported (or none: ended or dismissed while the app was not running).
+            await keepOne()
+            refresh()
+            for a in Activity<AskAttributes>.activities { watch(a) }
+            for await a in Activity<AskAttributes>.activityUpdates {
+                watch(a)
+                await keepOne()
+                refresh()
             }
-            for a in live { watch(a) }
-            for await a in Activity<AskAttributes>.activityUpdates { watch(a) }
         }
     }
 
@@ -109,26 +126,82 @@ final class Tokens {
         report()
     }
 
+    nonisolated private static func live(_ a: Activity<AskAttributes>) -> Bool {
+        a.activityState == .active || a.activityState == .stale
+    }
+
+    /// First sight of each live activity, saved; ids no longer live are dropped.
+    private func note(_ live: [Activity<AskAttributes>]) {
+        let now = Date().timeIntervalSince1970
+        var next: [String: Double] = [:]
+        for a in live { next[a.id] = seen[a.id] ?? now }
+        if next != seen {
+            seen = next
+            UserDefaults.standard.set(seen, forKey: seenKey)
+        }
+    }
+
+    /// The newest live activity: latest first sight; on a tie (strays
+    /// from before `tokens.seen` existed) the one last reported, then the
+    /// later one in `activities`.
+    private func newest(_ live: [Activity<AskAttributes>]) -> Activity<AskAttributes>? {
+        let reported = activity?["id"] as? String
+        let rank = { (i: Int, a: Activity<AskAttributes>) in (self.seen[a.id] ?? 0, a.id == reported ? 1 : 0, i) }
+        return live.enumerated().max { rank($0.offset, $0.element) < rank($1.offset, $1.element) }?.element
+    }
+
+    /// End every live activity but the newest.
+    private func keepOne() async {
+        let live = Activity<AskAttributes>.activities.filter(Self.live)
+        note(live)
+        guard live.count > 1, let keep = newest(live) else {
+            NSLog("buzz-vim alerts: %d live activity(ies)", live.count)
+            return
+        }
+        for a in live where a.id != keep.id {
+            NSLog("buzz-vim alerts: ending stray activity %@ (keeping %@)", a.id, keep.id)
+            tokens[a.id] = nil
+            await a.end(nil, dismissalPolicy: .immediate)
+        }
+        note([keep])
+        NSLog("buzz-vim alerts: 1 live activity (%@) after ending %d", keep.id, live.count - 1)
+    }
+
     private func watch(_ a: Activity<AskAttributes>) {
         guard watched.insert(a.id).inserted else { return }
-        // First seen (push-to-start wakes the app for it): the sender restarts an activity at 7.5 h from its own
-        // start time or this, whichever is earlier.
-        let started = Int(Date().timeIntervalSince1970)
         Task {
             for await data in a.pushTokenUpdates {
-                let first = (activity?["id"] as? String == a.id ? activity?["started_at"] as? Int : nil) ?? started
-                activity = ["id": a.id, "token": AlertLink.hex(data), "started_at": first]
-                report()
+                tokens[a.id] = AlertLink.hex(data)
+                refresh()
             }
         }
         Task {
             for await state in a.activityStateUpdates where state == .ended || state == .dismissed {
-                if activity?["id"] as? String == a.id {
-                    activity = nil
-                    report()
-                }
+                tokens[a.id] = nil
+                note(Activity<AskAttributes>.activities.filter(Self.live))
+                refresh()
             }
         }
+    }
+
+    /// Report the newest live activity (the one keepOne keeps), never an
+    /// older one. The sender restarts an activity at 7.5 h from its own
+    /// start time or `started_at` (this app's first sight of it), whichever
+    /// is earlier.
+    private func refresh() {
+        let keep = newest(Activity<AskAttributes>.activities.filter(Self.live))
+        if let a = keep, let token = tokens[a.id] {
+            activity = ["id": a.id, "token": token, "started_at": Int(seen[a.id] ?? Date().timeIntervalSince1970)]
+        } else if keep != nil {
+            // The newest has no token yet (a push-to-start just made it, or a
+            // launch before it is delivered again): post nothing until it
+            // arrives. A "none" while a card is live would make the sender
+            // start another one.
+            return
+        } else {
+            activity = nil
+        }
+        report()
     }
 
     private func snapshot() -> (object: [String: Any], key: String) {
@@ -141,10 +214,14 @@ final class Tokens {
     }
 
     /// Post the tokens when they differ from the last ones posted; a change
-    /// during a post is posted after it.
+    /// during a post is posted after it. Runs as a background task, so a
+    /// background wake (a push-to-start) finishes its post.
     private func report() {
         guard !posting else { dirty = true; return }
         posting = true
+        background = UIApplication.shared.beginBackgroundTask(withName: "buzz-vim alert tokens") { [weak self] in
+            MainActor.assumeIsolated { self?.endBackground() }
+        }
         Task {
             repeat {
                 dirty = false
@@ -155,6 +232,13 @@ final class Tokens {
                 }
             } while dirty
             posting = false
+            endBackground()
         }
+    }
+
+    private func endBackground() {
+        guard background != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(background)
+        background = .invalid
     }
 }
