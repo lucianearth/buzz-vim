@@ -5,8 +5,11 @@ import Foundation
 /// Simulator only: `xcrun simctl push` can't start a Live Activity, so with
 /// BUZZ_ALERTS_DEMO=1 (run-sim.sh) Buzz Vim runs one locally from
 /// the sender's own content-state type: hurting, then waiting, then ended,
-/// about 8 s apart. Its asks have "demo-" ids, which Answer.send skips.
+/// 30 s apart. Its asks have "demo-" ids, which Answer.send skips.
 enum AlertsDemo {
+    /// Long enough to lock the simulator and screenshot each state.
+    private static let phase = 30
+
     static func runIfAsked() {
         guard ProcessInfo.processInfo.environment["BUZZ_ALERTS_DEMO"] == "1" else { return }
         Task { await run() }
@@ -19,13 +22,15 @@ enum AlertsDemo {
     }
 
     private static func run() async {
-        let hurting = AskAttributes.ContentState(level: "hurting", count: 3, asks: [
-            ask("demo-1", "hurting", "Demo: relay is down on prod"),
+        // Five open asks and a top "what" too long for one line, so a
+        // screenshot shows the count once and the line truncated.
+        let hurting = AskAttributes.ContentState(level: "hurting", count: 5, asks: [
+            ask("demo-1", "hurting", "Demo: relay is down on prod and every client is getting connection errors"),
             ask("demo-2", "waiting", "Demo: merge the login fix?"),
             ask("demo-3", "fyi", "Demo: nightly backup finished"),
         ])
-        let waiting = AskAttributes.ContentState(level: "waiting", count: 2, asks: [
-            ask("demo-2", "waiting", "Demo: merge the login fix?"),
+        let waiting = AskAttributes.ContentState(level: "waiting", count: 5, asks: [
+            ask("demo-2", "waiting", "Demo: merge the login fix so lucian can sign in from the new phone again?"),
             ask("demo-3", "fyi", "Demo: nightly backup finished"),
         ])
         // Let the scene come to the foreground first: a request from the
@@ -39,11 +44,11 @@ enum AlertsDemo {
             NSLog("buzz-vim alerts demo: start failed: %@", "\(error)")
             return
         }
-        NSLog("buzz-vim alerts demo: started %@ (hurting, 3)", a.id)
-        try? await Task.sleep(for: .seconds(8))
+        NSLog("buzz-vim alerts demo: started %@ (hurting, 5)", a.id)
+        try? await Task.sleep(for: .seconds(phase))
         await a.update(ActivityContent(state: waiting, staleDate: nil))
-        NSLog("buzz-vim alerts demo: updated %@ (waiting, 2)", a.id)
-        try? await Task.sleep(for: .seconds(8))
+        NSLog("buzz-vim alerts demo: updated %@ (waiting, 5)", a.id)
+        try? await Task.sleep(for: .seconds(phase))
         await a.end(ActivityContent(state: AskAttributes.ContentState(level: "none", count: 0, asks: []), staleDate: nil),
                     dismissalPolicy: .immediate)
         NSLog("buzz-vim alerts demo: ended %@", a.id)
