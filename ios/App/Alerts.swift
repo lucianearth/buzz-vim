@@ -272,11 +272,15 @@ final class Tokens {
                 }
                 let changed = key != UserDefaults.standard.string(forKey: sentKey)
                 if changed || (fresh && current()) {
-                    if (try? await AlertLink.post(o)) != nil {
+                    let why = changed ? "changed" : "foreground"
+                    do {
+                        try await AlertLink.post(o)
                         UserDefaults.standard.set(key, forKey: sentKey)
                         lastPost = Date()
-                        NSLog("buzz-vim alerts: posted tokens (%@)", changed ? "changed" : "foreground")
+                        NSLog("buzz-vim alerts: posted tokens (%@)", why)
                         fresh = false
+                    } catch {
+                        NSLog("buzz-vim alerts: tokens post (%@) failed: %@", why, "\(error)")
                     }
                 }
             } while dirty
