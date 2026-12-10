@@ -1554,7 +1554,7 @@ async fn run(
     // Ticks missed while iOS froze the app fire once, not back to back
     // (after ~2h47m frozen: 33 channel loads and 149 heartbeats, 12-10 17:54Z).
     for i in [&mut heartbeat, &mut channels_poll, &mut tick] {
-        i.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        i.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     }
     channels_poll.tick().await;
     let mut was_online = false;
@@ -1714,24 +1714,29 @@ impl Engine {
         let r = self.relay.clone();
         let me = self.me();
         self.spawn(async move {
-            let res = async {
-                let membership = r
-                    .query(&[json!({"kinds": [39002], "#p": [me], "limit": 500})])
-                    .await?;
-                let ids: Vec<String> = membership
-                    .iter()
-                    .filter_map(|e| model::tag(e, "d").map(str::to_string))
-                    .collect();
-                let mut all = membership;
-                for chunk in ids.chunks(200) {
-                    all.extend(
-                        r.query(&[json!({"kinds": [39000], "#d": chunk, "limit": chunk.len()})])
+            // Its own task: a panic still ends the load (`channels_loading`).
+            let res = RT
+                .spawn(async move {
+                    let membership = r
+                        .query(&[json!({"kinds": [39002], "#p": [me], "limit": 500})])
+                        .await?;
+                    let ids: Vec<String> = membership
+                        .iter()
+                        .filter_map(|e| model::tag(e, "d").map(str::to_string))
+                        .collect();
+                    let mut all = membership;
+                    for chunk in ids.chunks(200) {
+                        all.extend(
+                            r.query(&[
+                                json!({"kinds": [39000], "#d": chunk, "limit": chunk.len()}),
+                            ])
                             .await?,
-                    );
-                }
-                Ok(all)
-            }
-            .await;
+                        );
+                    }
+                    Ok(all)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.into()));
             Msg::Channels(res)
         });
     }
@@ -2005,17 +2010,21 @@ impl Engine {
         if live.is_empty() {
             return;
         }
+        self.sub("needs", live);
         if self.needs_loading {
             self.needs_again = true;
             return;
         }
         self.needs_loading = true;
-        self.sub("needs", live);
         let r = self.relay.clone();
         let history = needs::filters(&ids, &dms, &op, now, false);
         self.spawn(async move {
-            let evs = r.query(&history).await.unwrap_or_default();
-            Msg::Needs(needs::fill_busy_lists(&r, evs).await)
+            // Its own task: a panic still ends the query (`needs_loading`).
+            let evs = RT.spawn(async move {
+                let evs = r.query(&history).await.unwrap_or_default();
+                needs::fill_busy_lists(&r, evs).await
+            });
+            Msg::Needs(evs.await.unwrap_or_default())
         });
     }
 
