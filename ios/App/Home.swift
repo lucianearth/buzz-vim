@@ -147,7 +147,7 @@ struct Home: View {
         }
         .onChange(of: tabs.map(\.id)) { _, _ in settle(client.tabs()) }
         .onChange(of: selected) { _, now in
-            Crash.shared.tab = Crash.tag(now, dm: tabs.first { $0.id == now }?.isDm)
+            Crash.shared.tab = crumbTab(now, tabs)
             Crash.shared.crumb("tab")
             client.openChannel(channel: channelPage(now))
             if fallback {
@@ -350,6 +350,13 @@ struct Home: View {
         return Dictionary(uniqueKeysWithValues: saved.map { ($0, Route(channel: $0, root: $1)) })
     }
 
+    /// The tab in the crumbs: its `Crash.tag`, plus " › thread" while a
+    /// thread is open in it. One builder, so a tab switch and settle()
+    /// name the same tab the same way.
+    private func crumbTab(_ id: String?, _ tabs: [ChannelTab]) -> String {
+        Crash.tag(id, dm: tabs.first { $0.id == id }?.isDm) + (id.flatMap { threads[$0] } == nil ? "" : " › thread")
+    }
+
     /// Keep the selection on a tab that exists, and tell Rust what's open.
     private func settle(_ tabs: [ChannelTab]) {
         let here = { (id: String) in channelPage(id) == nil || tabs.contains(where: { $0.id == id }) }
@@ -358,7 +365,7 @@ struct Home: View {
         } else if let s = selected, here(s) {
             // A restored tab never changes `selected`: name it in the crumbs
             // here (build 48's crumbs said tab= for a tab that was open).
-            let label = Crash.tag(s, dm: tabs.first { $0.id == s }?.isDm) + (threads[s] == nil ? "" : " › thread")
+            let label = crumbTab(s, tabs)
             if Crash.shared.tab != label {
                 Crash.shared.tab = label
                 Crash.shared.crumb("tab restored")

@@ -220,7 +220,7 @@ struct RowScroll: ViewModifier {
             .scrollPosition($position, anchor: held)
             .scrollDismissesKeyboard(.interactively)
             .onScrollGeometryChange(for: Edges.self, of: Edges.init) { _, now in edges = now }
-            .modifier(StayDown(name: name, fling: fling, on: follow, rows: !tl.messages.isEmpty, watch: watch) {
+            .modifier(StayDown(name: name, fling: fling, on: follow, heals: !tl.messages.isEmpty && watch) {
                 jump(RowJump.last(tl), .bottom, again: false)
             } heal: { to in
                 switch to {
@@ -267,11 +267,10 @@ struct RowScroll: ViewModifier {
 struct StayDown: ViewModifier {
     let name: String
     let fling: Fling
-    var on = true
-    /// The list has rows to show.
-    var rows = true
-    /// Heal it: false while it is hidden under a thread.
-    var watch = true
+    let on: Bool
+    /// Watch for a blank and heal it: the list has rows to show and is not
+    /// hidden under a thread.
+    let heals: Bool
     let down: () -> Void
     let heal: (_ to: Heal) -> Void
     @State private var blank = Blank()
@@ -304,7 +303,7 @@ struct StayDown: ViewModifier {
     func body(content: Content) -> some View {
         // The latest closures: a heal a quarter second from now must aim
         // at the rows as they are then.
-        let _ = blank.set(name: name, fling: fling, rows: rows && watch, heal: heal)
+        let _ = blank.set(name: name, fling: fling, rows: heals, heal: heal)
         content
             .onScrollGeometryChange(for: Box.self, of: Box.init) { old, now in
                 if now.past != old.past {
@@ -330,7 +329,7 @@ struct StayDown: ViewModifier {
                 blank.none = none
                 blank.watch()
             }
-            .onChange(of: rows && watch) { _, _ in blank.watch() }
+            .onChange(of: heals) { _, _ in blank.watch() }
             // Its page swiped into view in the tab pager: look again.
             .onScrollVisibilityChange(threshold: 0.5) { _ in blank.watch() }
     }
