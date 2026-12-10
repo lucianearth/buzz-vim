@@ -126,7 +126,7 @@ final class Tokens {
         report()
     }
 
-    private static func live(_ a: Activity<AskAttributes>) -> Bool {
+    nonisolated private static func live(_ a: Activity<AskAttributes>) -> Bool {
         a.activityState == .active || a.activityState == .stale
     }
 
@@ -141,10 +141,13 @@ final class Tokens {
         }
     }
 
-    /// The newest live activity: latest first sight, the later one in
-    /// `activities` on a tie.
+    /// The newest live activity: latest first sight; on a tie (strays
+    /// from before `tokens.seen` existed) the one last reported, then the
+    /// later one in `activities`.
     private func newest(_ live: [Activity<AskAttributes>]) -> Activity<AskAttributes>? {
-        live.enumerated().max { (seen[$0.element.id] ?? 0, $0.offset) < (seen[$1.element.id] ?? 0, $1.offset) }?.element
+        let reported = activity?["id"] as? String
+        let rank = { (i: Int, a: Activity<AskAttributes>) in (self.seen[a.id] ?? 0, a.id == reported ? 1 : 0, i) }
+        return live.enumerated().max { rank($0.offset, $0.element) < rank($1.offset, $1.element) }?.element
     }
 
     /// End every live activity but the newest.
@@ -181,17 +184,22 @@ final class Tokens {
         }
     }
 
-    /// Report the newest live activity that has its token, or none. The
-    /// sender restarts an activity at 7.5 h from its own start time or
-    /// `started_at` (this app's first sight of it), whichever is earlier.
+    /// Report the newest live activity (the one keepOne keeps), never an
+    /// older one. The sender restarts an activity at 7.5 h from its own
+    /// start time or `started_at` (this app's first sight of it), whichever
+    /// is earlier.
     private func refresh() {
-        let live = Activity<AskAttributes>.activities.filter(Self.live)
-        if let a = newest(live.filter { tokens[$0.id] != nil }), let token = tokens[a.id] {
+        let keep = newest(Activity<AskAttributes>.activities.filter(Self.live))
+        if let a = keep, let token = tokens[a.id] {
             activity = ["id": a.id, "token": token, "started_at": Int(seen[a.id] ?? Date().timeIntervalSince1970)]
-        } else if let id = activity?["id"] as? String, live.contains(where: { $0.id == id }) {
-            // Still live, its token not delivered again yet (a launch): keep
-            // the one last reported rather than post none for a moment.
+        } else if let a = keep, activity?["id"] as? String == a.id {
+            // The one last reported, its token not delivered again yet (a
+            // launch): keep the report rather than post none for a moment.
         } else {
+            // None live, or the newest has no token yet (a push-to-start just
+            // made it). The sender takes a "none" posted within 2 minutes of
+            // its start as not yet reported (ask-push START_GRACE), and this
+            // is posted again with the token as soon as it arrives.
             activity = nil
         }
         report()
