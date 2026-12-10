@@ -280,10 +280,11 @@ pub struct ControlNote {
     /// Any other schema: the details as pretty JSON, cut to what a code
     /// block in a message row may draw ([`crate::clip`]).
     pub details_json: Option<String>,
-    /// All of it when `details_json` was cut, for the "show all" view: a
-    /// `control-details` fence of 300 lines of 1400 columns, drawn whole
-    /// in a code block, takes gigabytes.
-    pub details_full: Option<String>,
+    /// `details_json` was cut: [`Client::control_details_full`] has all of
+    /// it, for the "show all" view. Not carried here: a `control-details`
+    /// fence of 300 lines of 1400 columns would be copied on every redraw
+    /// of the note page (as [`crate::Message::shortened`]).
+    pub details_shortened: bool,
     pub details_error: Option<String>,
     /// Files on the note, by name.
     pub files: Vec<String>,
@@ -657,11 +658,21 @@ fn flow_tables(d: &Value) -> Vec<ControlTable> {
     .collect()
 }
 
-/// Pretty JSON as the note page draws it, and all of it when that was cut.
-fn details_view(json: &str) -> (String, Option<String>) {
-    match crate::clip_code(json, crate::MESSAGE_CHARS) {
-        (shown, true) => (shown, Some(json.to_string())),
-        (_, false) => (json.to_string(), None),
+/// A note's details as pretty JSON, for any schema the page doesn't draw
+/// itself (hooks/1 and flow/1 have their charts and tables).
+fn details_pretty(n: &Note) -> Option<String> {
+    let drawn = matches!(n.schema.as_deref(), Some("hooks/1" | "flow/1"));
+    match &n.details {
+        Ok(d) if !drawn => serde_json::to_string_pretty(d).ok(),
+        _ => None,
+    }
+}
+
+/// Pretty JSON as the note page draws it, and whether that was cut.
+fn details_view(json: String) -> (String, bool) {
+    match crate::clip_code(&json, crate::MESSAGE_CHARS) {
+        (shown, true) => (shown, true),
+        (_, false) => (json, false),
     }
 }
 
@@ -682,11 +693,9 @@ pub(crate) fn note(
     } else {
         (vec![], vec![])
     };
-    let details = match &n.details {
-        Ok(d) if !hooks && !flow => serde_json::to_string_pretty(d)
-            .ok()
-            .map(|j| details_view(&j)),
-        _ => None,
+    let (details_json, details_shortened) = match details_pretty(n).map(details_view) {
+        Some((shown, cut)) => (Some(shown), cut),
+        None => (None, false),
     };
     ControlNote {
         id: n.id.clone(),
@@ -743,8 +752,8 @@ pub(crate) fn note(
             Ok(d) if flow => flow_tables(d),
             _ => vec![],
         },
-        details_json: details.as_ref().map(|(shown, _)| shown.clone()),
-        details_full: details.and_then(|(_, full)| full),
+        details_json,
+        details_shortened,
         details_error: n.details.as_ref().err().cloned(),
         files: n
             .media
@@ -899,6 +908,12 @@ impl Client {
         Some(note(&e.control, n, &me, &|p| e.store.name_of(p), now()))
     }
 
+    /// A note's whole details JSON ([`ControlNote::details_shortened`]),
+    /// for the "show all" view: fetched on the tap, not on every redraw.
+    pub fn control_details_full(&self, id: String) -> Option<String> {
+        details_pretty(self.engine.lock().unwrap().control.note(&id)?)
+    }
+
     /// Vote for a request's action: its declared emoji as a reaction. Errs
     /// at once when you can't (closed, not an approver, voted already);
     /// how the send went comes as a notice.
@@ -920,16 +935,52 @@ mod tests {
             .map(|i| serde_json::json!({ "i": i, "k": "x".repeat(1400) }))
             .collect();
         let json = serde_json::to_string_pretty(&Value::Array(rows)).unwrap();
-        let (shown, full) = details_view(&json);
+        let (shown, cut) = details_view(json.clone());
+        assert!(cut);
         assert!(shown.lines().count() <= crate::CODE_LINES + 1);
         assert!(
             shown
                 .lines()
                 .all(|l| l.chars().count() <= crate::CODE_COLS + 1)
         );
-        assert_eq!(full.as_deref(), Some(json.as_str()));
         let small = "{\n  \"held_n\": 1\n}";
-        assert_eq!(details_view(small), (small.to_string(), None));
+        assert_eq!(details_view(small.into()), (small.to_string(), false));
+    }
+
+    /// The note page carries only the cut block and a flag; the whole
+    /// details come from `control_details_full`'s lookup, on the tap.
+    #[test]
+    fn a_cut_note_carries_a_flag_and_the_whole_json_is_fetched() {
+        let bot = Keys::generate();
+        let mut b = Board::new(CH);
+        let rows: Vec<Value> = (0..300)
+            .map(|i| json!({ "i": i, "k": "x".repeat(1400) }))
+            .collect();
+        let d = Value::Array(rows);
+        let e = note_ev(&bot, "big", "big/1", TODAY, "taskbot", NOW - 10, &d, &[]);
+        b.apply(&e);
+        b.loaded = true;
+        let n = b.note(&e.id.to_hex()).unwrap();
+        let page = note(&b, n, "me", &|p: &str| p.to_string(), NOW);
+        assert!(page.details_shortened);
+        assert!(page.details_json.as_ref().unwrap().len() < 20_000);
+        assert_eq!(
+            details_pretty(n).as_deref(),
+            Some(serde_json::to_string_pretty(&d).unwrap().as_str())
+        );
+        // hooks/1 and flow/1 draw their own: no JSON, nothing to fetch.
+        let h = note_ev(
+            &bot,
+            "hooks",
+            "hooks/1",
+            TODAY,
+            "taskbot",
+            NOW - 5,
+            &hooks(1),
+            &[],
+        );
+        b.apply(&h);
+        assert_eq!(details_pretty(b.note(&h.id.to_hex()).unwrap()), None);
     }
     use buzz_vim_core::control::{
         DETAILS_FENCE, TAG_ACTION, TAG_APPROVER, TAG_DAY, TAG_SCHEMA, TAG_SOURCE, TAG_STATUS,
@@ -1304,7 +1355,7 @@ mod tests {
             }]
         );
         assert!(r.details_json.as_deref().unwrap().contains("\"held_n\": 1"));
-        assert_eq!(r.details_full, None);
+        assert!(!r.details_shortened);
         assert!(r.charts.is_empty() && r.gauges.is_empty() && r.tables.is_empty());
         assert_eq!(
             r.link,
