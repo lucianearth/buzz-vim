@@ -527,6 +527,8 @@ enum Msg {
         older: bool,
     },
     Events(anyhow::Result<Vec<Event>>),
+    /// The needs history (`load_needs`), folded in as `Events`.
+    Needs(Vec<Event>),
     Archived(anyhow::Result<Vec<String>>),
     Unread {
         channel: String,
@@ -575,6 +577,12 @@ struct Engine {
     /// tab -> the section it came from ("" for the all-channels fallback).
     tab_section: HashMap<String, String>,
     channels_loaded: bool,
+    /// At most one channels load and one needs history query in flight; a
+    /// call while one runs sets `*_again`, and that runs once when it ends.
+    channels_loading: bool,
+    channels_again: bool,
+    needs_loading: bool,
+    needs_again: bool,
     sections_loaded: bool,
     /// Tab orders set before the synced one loaded (the phone's old local
     /// order at launch): folded in under it once it has, then written.
@@ -702,6 +710,10 @@ impl Client {
             tabs: vec![],
             tab_section: HashMap::new(),
             channels_loaded: false,
+            channels_loading: false,
+            channels_again: false,
+            needs_loading: false,
+            needs_again: false,
             sections_loaded: false,
             order_pending: HashMap::new(),
             agents: Agents::default(),
@@ -959,7 +971,7 @@ impl Client {
     /// Fetch channels and sections again: new channels appear, archived
     /// ones drop. Live updates do this too; this covers what they miss.
     pub fn refresh(&self) {
-        let e = self.engine.lock().unwrap();
+        let mut e = self.engine.lock().unwrap();
         e.load_channels();
         e.load_lanes();
     }
@@ -1539,6 +1551,11 @@ async fn run(
     let mut heartbeat = tokio::time::interval(Duration::from_secs(60));
     let mut channels_poll = tokio::time::interval(Duration::from_secs(300));
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // Ticks missed while iOS froze the app fire once, not back to back
+    // (after ~2h47m frozen: 33 channel loads and 149 heartbeats, 12-10 17:54Z).
+    for i in [&mut heartbeat, &mut channels_poll, &mut tick] {
+        i.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    }
     channels_poll.tick().await;
     let mut was_online = false;
     loop {
@@ -1688,28 +1705,38 @@ impl Engine {
         self.spawn(async move { Msg::Archived(r.archived().await) });
     }
 
-    fn load_channels(&self) {
+    fn load_channels(&mut self) {
+        if self.channels_loading {
+            self.channels_again = true;
+            return;
+        }
+        self.channels_loading = true;
         let r = self.relay.clone();
         let me = self.me();
         self.spawn(async move {
-            let res = async {
-                let membership = r
-                    .query(&[json!({"kinds": [39002], "#p": [me], "limit": 500})])
-                    .await?;
-                let ids: Vec<String> = membership
-                    .iter()
-                    .filter_map(|e| model::tag(e, "d").map(str::to_string))
-                    .collect();
-                let mut all = membership;
-                for chunk in ids.chunks(200) {
-                    all.extend(
-                        r.query(&[json!({"kinds": [39000], "#d": chunk, "limit": chunk.len()})])
+            // Its own task: a panic still ends the load (`channels_loading`).
+            let res = RT
+                .spawn(async move {
+                    let membership = r
+                        .query(&[json!({"kinds": [39002], "#p": [me], "limit": 500})])
+                        .await?;
+                    let ids: Vec<String> = membership
+                        .iter()
+                        .filter_map(|e| model::tag(e, "d").map(str::to_string))
+                        .collect();
+                    let mut all = membership;
+                    for chunk in ids.chunks(200) {
+                        all.extend(
+                            r.query(&[
+                                json!({"kinds": [39000], "#d": chunk, "limit": chunk.len()}),
+                            ])
                             .await?,
-                    );
-                }
-                Ok(all)
-            }
-            .await;
+                        );
+                    }
+                    Ok(all)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.into()));
             Msg::Channels(res)
         });
     }
@@ -1984,11 +2011,20 @@ impl Engine {
             return;
         }
         self.sub("needs", live);
+        if self.needs_loading {
+            self.needs_again = true;
+            return;
+        }
+        self.needs_loading = true;
         let r = self.relay.clone();
         let history = needs::filters(&ids, &dms, &op, now, false);
         self.spawn(async move {
-            let evs = r.query(&history).await.unwrap_or_default();
-            Msg::Events(Ok(needs::fill_busy_lists(&r, evs).await))
+            // Its own task: a panic still ends the query (`needs_loading`).
+            let evs = RT.spawn(async move {
+                let evs = r.query(&history).await.unwrap_or_default();
+                needs::fill_busy_lists(&r, evs).await
+            });
+            Msg::Needs(evs.await.unwrap_or_default())
         });
     }
 
@@ -2055,6 +2091,12 @@ impl Engine {
     }
 
     fn handle(&mut self, msg: Msg) {
+        if let Msg::Channels(_) = msg {
+            self.channels_loading = false;
+            if std::mem::take(&mut self.channels_again) {
+                self.load_channels();
+            }
+        }
         match msg {
             Msg::ReadState(r) => {
                 if let Ok(evs) = r {
@@ -2103,6 +2145,13 @@ impl Engine {
                             ch.mentioned.insert(ev.id.to_hex());
                         }
                     }
+                }
+            }
+            Msg::Needs(evs) => {
+                self.needs_loading = false;
+                self.handle(Msg::Events(Ok(evs)));
+                if std::mem::take(&mut self.needs_again) {
+                    self.load_needs();
                 }
             }
             Msg::Channels(Ok(evs)) => {
@@ -3313,6 +3362,10 @@ mod tests {
             tabs: vec![],
             tab_section: HashMap::new(),
             channels_loaded: false,
+            channels_loading: false,
+            channels_again: false,
+            needs_loading: false,
+            needs_again: false,
             sections_loaded: false,
             order_pending: HashMap::new(),
             agents: Agents::default(),
@@ -3338,6 +3391,72 @@ mod tests {
             control: Board::new(ctl::DEFAULT_CHANNEL),
             control_open: false,
         }
+    }
+
+    /// Back from hours frozen, the app fired 33 channel loads and then 32
+    /// identical needs history queries at once (12-10 17:54Z). Loads asked
+    /// for while one is in flight make no query; one more runs after it.
+    #[test]
+    fn loads_coalesce_while_one_is_in_flight() {
+        use std::io::Read;
+        // A relay that takes every query and never answers: each stays in flight.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", server.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            let mut held = vec![];
+            for mut c in server.incoming().flatten() {
+                c.set_read_timeout(Some(Duration::from_millis(200))).ok();
+                let (mut req, mut buf) = (vec![], [0u8; 1 << 14]);
+                while let Ok(n @ 1..) = c.read(&mut buf) {
+                    req.extend_from_slice(&buf[..n]);
+                }
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&req).into_owned());
+                held.push(c);
+            }
+        });
+        // Queries whose body has `what`, once no more come in.
+        let count = |what: &str, want: usize| {
+            let n = || {
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.contains(what))
+                    .count()
+            };
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while n() < want && std::time::Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            std::thread::sleep(Duration::from_millis(1500));
+            n()
+        };
+        let mut e = engine();
+        let _g = RT.enter();
+        e.relay = Relay::new(&url, e.relay.keys.clone(), None).unwrap();
+
+        for _ in 0..32 {
+            e.load_channels();
+        }
+        assert_eq!(count("39002", 1), 1, "one channels load in flight");
+        e.handle(Msg::Channels(Err(anyhow::anyhow!("ended"))));
+        assert_eq!(count("39002", 2), 2, "one more for the calls meanwhile");
+        e.handle(Msg::Channels(Err(anyhow::anyhow!("ended"))));
+        assert_eq!(count("39002", 2), 2, "then none");
+
+        let ch = e.store.channel_mut("c1");
+        ch.is_member = true;
+        for _ in 0..32 {
+            e.load_needs();
+        }
+        assert_eq!(count("#h", 1), 1, "one needs history query in flight");
+        e.handle(Msg::Needs(vec![]));
+        assert_eq!(count("#h", 2), 2, "one more for the calls meanwhile");
+        e.handle(Msg::Needs(vec![]));
+        assert_eq!(count("#h", 2), 2, "then none");
     }
 
     /// The phone's mode picker takes the core's paths: a saved pick shows
