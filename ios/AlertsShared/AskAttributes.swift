@@ -22,8 +22,8 @@ struct AskAttributes: ActivityAttributes {
         var what: String
         var action: String
         var cost: String
-        /// {action name: emoji}: the notification's actions post the emoji
-        /// as the owner's reaction.
+        /// {action name: emoji}, as the sender sends it; the card shows no
+        /// buttons, so nothing reads it.
         var actions: [String: String]
 
         enum CodingKeys: String, CodingKey {

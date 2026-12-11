@@ -2,8 +2,8 @@ import SwiftUI
 import UserNotifications
 
 /// The notification center's delegate for ask-push's ASK alerts
-/// (Alerts.swift): their go/decline answer the ask, and a tap or Open opens
-/// its note in #control; any other tap (a push) opens its link. The
+/// (Alerts.swift): a tap opens the ask's source thread; any other tap (a
+/// push) opens its link. The
 /// watcher's state no longer notifies locally: a channel waits on him
 /// through an ask, and ask-push pushes those.
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
@@ -32,16 +32,10 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         let info = response.notification.request.content.userInfo
         let ask = Alerts.ask(info)
-        if let ask, response.actionIdentifier == "go" || response.actionIdentifier == "decline" {
-            Task {
-                await Alerts.answer(ask, action: response.actionIdentifier)
-                completionHandler()
-            }
-            return
-        }
-        let link = ask.map { Alerts.link($0.id) } ?? info["link"] as? String
         DispatchQueue.main.async {
-            if let link, let m = self.model, let c = m.client, let f = c.follow(url: link) {
+            guard let m = self.model, let c = m.client else { return completionHandler() }
+            if let link = ask.map({ Alerts.link($0, client: c) }) ?? info["link"] as? String,
+               let f = c.follow(url: link) {
                 m.follow(f)
             }
             completionHandler()

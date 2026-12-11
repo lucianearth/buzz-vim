@@ -152,17 +152,17 @@ Asks also come to the phone from aei's own sender (`host/ask-push.py` on infra-b
   on you", "Prod hurting"); tapping it opens the app. The sender starts it with
   push-to-start and updates it on the activity's own token (topic
   `com.lucianhymer.buzzvim.push-type.liveactivity`).
-- Time Sensitive alerts for hurting asks (category `ASK`: 👍 Go and 👎 Decline need the unlock, Open
-  opens the ask's note in #control). They carry `ask`, `actions` and `push_id`; that is how the
-  notification extension tells them from the gateway's content-free wakes. For these it changes nothing
+- Time Sensitive alerts for hurting asks, no buttons: a tap opens the ask's source thread (as its needs
+  row does; its note in #control until #control has loaded). They carry `ask` and `push_id`; that is how
+  the notification extension tells them from the gateway's content-free wakes. For these it changes nothing
   and posts the delivery receipt.
 - The app posts its tokens (APNs device token, push-to-start, the live activity's) and the extension its
   receipts as `json alert-app` messages in #buzz-alerts-app (`ALERT_APP_CHANNEL` in `ios/project.yml`,
   the sender's `ASK_PUSH_CHANNEL`), signed by the logged-in key. The device token is the same one enrolled
   with the gateway; both senders push to it.
 - The open asks are the Control chip's open requests; an ask the watcher marked `ask-relayed` (you
-  answered an agent's ask in its thread) no longer flags or shows there, nor does a closed one in the ask
-  topic's days (`needs.rs`, `control.rs`, the sender's `needs_lucian`).
+  answered an agent's ask in its thread, or ask-watch swept it as stale) no longer flags or shows there,
+  nor does a closed one in the ask topic's days (`needs.rs`, `control.rs`, the sender's `needs_lucian`).
 `ios/run-sim.sh` with `BUZZ_ALERTS_DEMO=1` runs the Live Activity locally on the simulator (hurting,
 then waiting, then ended, 30 s apart): `simctl push` can't start one.
 
