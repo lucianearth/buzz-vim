@@ -11,31 +11,37 @@ struct AlertsWidgets: WidgetBundle {
 /// count, no buttons ("Nothing needs you", "N waiting on you", "Prod
 /// hurting"). Tapping the card opens Buzz Vim, whose tab 0 lists every open
 /// ask. The expanded Dynamic Island shows the same line.
+///
+/// Past the stale-date the sender puts on every update (ask-push, aei
+/// 8921cbaf), the sender has stopped: the card turns grey and reads "Feed
+/// stale" instead of a state nobody is keeping true.
 struct AskActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: AskAttributes.self) { context in
-            Card(state: context.state, island: false)
+            let level = Level.shown(context.state.level, stale: context.isStale)
+            Card(state: context.state, stale: context.isStale, island: false)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
-                .activityBackgroundTint(Level.color(context.state.level))
+                .activityBackgroundTint(Level.color(level))
                 .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
             let s = context.state
+            let level = Level.shown(s.level, stale: context.isStale)
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.bottom) {
-                    Card(state: s, island: true).padding(.horizontal, 6).padding(.bottom, 4)
+                    Card(state: s, stale: context.isStale, island: true).padding(.horizontal, 6).padding(.bottom, 4)
                 }
             } compactLeading: {
-                Dot(level: s.level)
+                Dot(level: level)
             } compactTrailing: {
-                Text("\(s.count)").bold().monospacedDigit().foregroundStyle(Level.color(s.level))
+                Text("\(s.count)").bold().monospacedDigit().foregroundStyle(Level.color(level))
             } minimal: {
                 ZStack {
-                    Circle().fill(Level.color(s.level))
+                    Circle().fill(Level.color(level))
                     Text("\(s.count)").font(.caption2.bold()).monospacedDigit().foregroundStyle(.white)
                 }
             }
-            .keylineTint(Level.color(s.level))
+            .keylineTint(Level.color(level))
         }
     }
 }
@@ -53,18 +59,21 @@ struct Dot: View {
 /// color instead.
 struct Card: View {
     let state: AskAttributes.ContentState
+    let stale: Bool
     let island: Bool
 
     var body: some View {
+        let level = Level.shown(state.level, stale: stale)
         HStack(spacing: 6) {
             if island {
-                Dot(level: state.level)
+                Dot(level: level)
             } else {
-                Image(systemName: Level.glyph(state.level)).font(.subheadline.bold())
+                Image(systemName: stale ? "exclamationmark.arrow.circlepath" : Level.glyph(level))
+                    .font(.subheadline.bold())
             }
-            Text(Level.headline(state.level, count: state.count))
+            Text(stale ? "Feed stale" : Level.headline(state.level, count: state.count))
                 .font(.headline).monospacedDigit().lineLimit(1)
-                .foregroundStyle(island ? Level.color(state.level) : .white)
+                .foregroundStyle(island ? Level.color(level) : .white)
             Spacer(minLength: 0)
         }
         .foregroundStyle(.white)
