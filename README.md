@@ -152,10 +152,10 @@ Asks also come to the phone from aei's own sender (`host/ask-push.py` on infra-b
   on you", "Prod hurting"); tapping it opens the app. The sender starts it with
   push-to-start and updates it on the activity's own token (topic
   `com.lucianhymer.buzzvim.push-type.liveactivity`).
-- Time Sensitive alerts for hurting asks, no buttons: a tap opens the ask's source thread (as its needs
-  row does; its note in #control until #control has loaded). They carry `ask` and `push_id`; that is how
-  the notification extension tells them from the gateway's content-free wakes. For these it changes nothing
-  and posts the delivery receipt.
+- Time Sensitive alerts for hurting asks, no buttons: a tap opens the ask's source thread (as its
+  Control note page does; its note in #control until #control has loaded). They carry `ask` and
+  `push_id`; that is how the notification extension tells them from the gateway's content-free wakes.
+  For these it changes nothing and posts the delivery receipt.
 - The app posts its tokens (APNs device token, push-to-start, the live activity's) and the extension its
   receipts as `json alert-app` messages in #buzz-alerts-app (`ALERT_APP_CHANNEL` in `ios/project.yml`,
   the sender's `ASK_PUSH_CHANNEL`), signed by the logged-in key. The device token is the same one enrolled

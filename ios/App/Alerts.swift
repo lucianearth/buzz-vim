@@ -11,7 +11,8 @@ import UserNotifications
 /// - Time Sensitive alerts for hurting asks, carrying `ask` and `push_id`
 ///   (NotificationService posts the receipt; the gateway's content-free
 ///   wakes carry none of these). No buttons: a tap opens the ask's source
-///   thread (`Notifier`), where lucian answers it, as the needs rows do.
+///   thread (`Notifier`), where lucian answers it, as its Control note
+///   page does.
 /// The open asks themselves are tab 0's ask rows (core needs.rs).
 enum Alerts {
     /// At launch, before `didFinishLaunching` returns, so a tap on a
@@ -31,10 +32,10 @@ enum Alerts {
         return id
     }
 
-    /// Where a tap on an ask's alert goes: its source thread (core
-    /// Note::source_link, the needs row's link) once #control is loaded,
-    /// else its note in #control (core control::DEFAULT_CHANNEL), whose
-    /// page links the thread.
+    /// Where a tap on an ask's alert goes: its source thread (ControlNote.link,
+    /// core Note::source_link, as its note page opens) once #control is
+    /// loaded, else its note in #control (core control::DEFAULT_CHANNEL),
+    /// whose page links the thread.
     static func link(_ ask: String, client: Client?) -> String {
         client?.controlNote(id: ask)?.link
             ?? "buzz://message?channel=ee7289a1-e875-43fd-9fdb-42aa5451be05&id=\(ask)"
