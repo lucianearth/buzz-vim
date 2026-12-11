@@ -149,7 +149,8 @@ Asks also come to the phone from aei's own sender (`host/ask-push.py` on infra-b
 2026-12-09):
 - A Live Activity and Dynamic Island (`ios/AlertsWidget`, the `AlertsWidget` extension) in the color of
   the highest open ask level: one line, a state and a count, no buttons ("Nothing needs you", "N waiting
-  on you", "Prod hurting"); tapping it opens the app. The sender starts it with
+  on you", "Prod hurting"); tapping it opens the app. Past the stale-date the sender sets on every start
+  and update (now + 1 h, refreshed every 15 min while it runs) it turns grey and reads "Feed stale". The sender starts it with
   push-to-start and updates it on the activity's own token (topic
   `com.lucianhymer.buzzvim.push-type.liveactivity`).
 - Time Sensitive alerts for hurting asks, no buttons: a tap opens the ask's source thread (as its

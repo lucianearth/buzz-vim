@@ -43,6 +43,12 @@ enum Level {
         }
     }
 
+    /// The level the card is drawn in: none (grey) once the feed is stale,
+    /// so a stopped sender never leaves a red or amber card up.
+    static func shown(_ level: String, stale: Bool) -> String {
+        stale ? "none" : level
+    }
+
     static func glyph(_ level: String) -> String {
         switch level {
         case "hurting": "flame.fill"
