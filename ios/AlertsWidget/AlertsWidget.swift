@@ -14,7 +14,8 @@ struct AlertsWidgets: WidgetBundle {
 ///
 /// Past the stale-date the sender puts on every update (ask-push, aei
 /// 8921cbaf), the sender has stopped: the card turns grey and reads "Feed
-/// stale" instead of a state nobody is keeping true.
+/// stale" instead of a state nobody is keeping true. The compact and minimal
+/// islands show the stale glyph instead of a count nobody is keeping true.
 struct AskActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: AskAttributes.self) { context in
@@ -34,17 +35,28 @@ struct AskActivity: Widget {
             } compactLeading: {
                 Dot(level: level)
             } compactTrailing: {
-                Text("\(s.count)").bold().monospacedDigit().foregroundStyle(Level.color(level))
+                if context.isStale {
+                    Image(systemName: staleGlyph).bold().foregroundStyle(Level.color(level))
+                } else {
+                    Text("\(s.count)").bold().monospacedDigit().foregroundStyle(Level.color(level))
+                }
             } minimal: {
                 ZStack {
                     Circle().fill(Level.color(level))
-                    Text("\(s.count)").font(.caption2.bold()).monospacedDigit().foregroundStyle(.white)
+                    if context.isStale {
+                        Image(systemName: staleGlyph).font(.caption2.bold()).foregroundStyle(.white)
+                    } else {
+                        Text("\(s.count)").font(.caption2.bold()).monospacedDigit().foregroundStyle(.white)
+                    }
                 }
             }
             .keylineTint(Level.color(level))
         }
     }
 }
+
+/// The glyph a stale card shows where the level's glyph or the count would be.
+let staleGlyph = "exclamationmark.arrow.circlepath"
 
 struct Dot: View {
     let level: String
@@ -68,7 +80,7 @@ struct Card: View {
             if island {
                 Dot(level: level)
             } else {
-                Image(systemName: stale ? "exclamationmark.arrow.circlepath" : Level.glyph(level))
+                Image(systemName: stale ? staleGlyph : Level.glyph(level))
                     .font(.subheadline.bold())
             }
             Text(stale ? "Feed stale" : Level.headline(state.level, count: state.count))
