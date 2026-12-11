@@ -51,8 +51,9 @@ enum Level {
         }
     }
 
-    /// The card's one line: a state and a count. ask-push counts only
-    /// hurting and waiting asks (fyi stays off the card).
+    /// The card's one line: a state and a count. An fyi level reads as
+    /// nothing; `count` is ask-push's (it should count hurting and waiting
+    /// asks only, checklist 2ceeeceb).
     static func headline(_ level: String, count: Int) -> String {
         switch level {
         case "hurting": "Prod hurting"

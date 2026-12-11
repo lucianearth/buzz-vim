@@ -444,10 +444,19 @@ impl Board {
         best.into_values().collect()
     }
 
+    /// [`Board::latest`] as the pages show it: an ask only while it is
+    /// lucian's, open and not relayed ([`Board::open_requests`]).
+    fn shown(&self) -> Vec<&Note> {
+        self.latest()
+            .into_iter()
+            .filter(|n| !n.is_ask() || self.is_open(n))
+            .collect()
+    }
+
     /// The first screen: one row per topic, by name.
     pub fn topics(&self) -> Vec<TopicRow> {
         let mut by: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>, usize)> = BTreeMap::new();
-        for n in self.latest() {
+        for n in self.shown() {
             let e = by.entry(n.topic.clone()).or_default();
             e.0.insert(n.day.clone().unwrap_or_default());
             e.1.insert(n.source.clone().unwrap_or_default());
@@ -472,14 +481,12 @@ impl Board {
     }
 
     /// A topic's notes, newest day first, then by source, then newest
-    /// written (asks share a day and source). An ask shows only while it
-    /// is lucian's: open and not relayed ([`Board::open_requests`]).
+    /// written (asks share a day and source). Asks as [`Board::shown`].
     pub fn days(&self, topic: &str) -> Vec<&Note> {
         let mut v: Vec<&Note> = self
-            .latest()
+            .shown()
             .into_iter()
             .filter(|n| n.topic == topic)
-            .filter(|n| !n.is_ask() || self.is_open(n))
             .collect();
         v.sort_by(|a, b| {
             b.day
@@ -1299,7 +1306,7 @@ impl Board {
     /// The overview's tiles: the known topics in their order, then any
     /// other topic by name. `today` ends the sparklines (YYYY-MM-DD).
     pub fn tiles(&self, today: &str) -> Vec<Tile> {
-        let latest = self.latest();
+        let latest = self.shown();
         let mut names: Vec<String> = KNOWN_TOPICS.iter().map(|s| s.to_string()).collect();
         let others: BTreeSet<&str> = latest
             .iter()

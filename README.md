@@ -27,10 +27,11 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
 - `j` `k` move, `d` `u` (or PgDn PgUp) a screen down or up, `^d` `^u` half a screen (in the checklist: a page of
   items), `1`–`9` jump to a tab, `H` `L` or `⇥` cycle tabs (round again past the last)
 - Tabs show the channel's mode (🧠 ideating, 🚀 running, nothing when off) and flash to 🚩 when the channel
-  needs you (running: the watcher says so or the wrap-up just finished; ideating: a bot posted after you and
-  no agent is working) or to 📣 for a person's @mention or DM. 🚩 outranks 📣. Off channels and DMs show a
+  needs you (an open ask from it, or running and the wrap-up just finished; ideating: a bot posted after you and
+  no agent is working; the watcher's state alone flags nothing) or to 📣 for a person's @mention or DM. 🚩 outranks 📣. Off channels and DMs show a
   steady 📣. Running tabs show no unread count. `!` jumps to the next flagged tab, oldest first. An open ask
-  in #control (ask/1) naming you as approver flags the #control tab until its close rule closes it (your 👍/👎 on it or on the
+  in #control (ask/1) naming you as approver flags its source channel's tab (`details.channel`; a source
+  that is no tab of yours flags none) and opens its source thread (`details.link`) until its close rule closes it (your 👍/👎 on it or on the
   watcher's `ask-ping` reply in its thread, your reply in its thread, or a `closed` status reply), and the status line shows the
   highest open one as `ask: hurting` (red), `ask: waiting` (amber) or `ask: fyi`. A note is an ask only when its details are a
   JSON object with `level` hurting/waiting/fyi and `what`, `do`, `cost`, `channel`, `link` each non-blank text of at most
@@ -104,14 +105,11 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
 
 The iPhone app (`ios/`, on the same core through `ffi/`) shows each channel's mode in its tab chip the way
 the terminal does: 🧠 ideating, 🚀 running, nothing when off, flashing to 🚩 when the channel needs you or to
-📣 for a person's @mention or DM (🚩 outranks 📣; off channels and DMs hold a steady 📣); an open ask flags the
-#control chip until it closes. Running chips show
+📣 for a person's @mention or DM (🚩 outranks 📣; off channels and DMs hold a steady 📣); an open ask flags its
+source channel's chip until it closes. Running chips show
 no unread count. Tab 0 is gone: every channel's status line carries ⚑ N, the number of flagged tabs, and
 tapping it opens the next flagged one, oldest first and round again, as `!` does. The mode button at the top, beside the online line, is
 the `M` picker: ideating, running (posts the go, then flips the header to running with it; a channel with no list asks a bot for one) or off, set at once.
-The app posts a local notification for each new watcher row its sync sees (stalled, waiting on lucian,
-waiting on release), once per row, and only for rows that began after the phone started watching. That
-works while the app runs.
 
 Q is the button at the top right, beside the online line. It opens the same Q as the terminal's (the same
 core function builds the message): a new top-level message in #quick, starting with `[Q]` and @mentioning
@@ -144,17 +142,14 @@ the notification extension fetches the message and shows it: a watcher ping star
 `Dropped out:` is titled `Your turn · #channel` or `Dropped out · #channel`, an ask's ping starting `Ask:`
 `Ask · #channel`, anything else `#channel · who`. The lease follows the
 watcher's keys, renews while the app runs, and goes on logout (a logout offline finishes at the next
-launch or foreground: the gateway forgets the relay key, and no new lease goes out before that). While it
-is live the app posts no local notification for a watcher row with its ping out, so nothing comes twice;
-a watcher row without a ping still gets one. It needs a relay that advertises `buzz-push-v1` in its NIP-11.
+launch or foreground: the gateway forgets the relay key, and no new lease goes out before that). It needs a relay that advertises `buzz-push-v1` in its NIP-11.
 
 Asks also come to the phone from aei's own sender (`host/ask-push.py` on infra-box, its own APNs key, topic
 `com.lucianhymer.buzzvim`), the alert half that used to be the separate Buzz Alerts app (folded in
 2026-12-09):
 - A Live Activity and Dynamic Island (`ios/AlertsWidget`, the `AlertsWidget` extension) in the color of
-  the highest open ask level, with the top ask and its go/decline buttons. The buttons (`AnswerAsk`,
-  `ios/AlertsShared`) react as you with the ask's declared emoji, from an unlocked phone only: iOS 26 asks
-  for the unlock, and the app refuses while protected data is gone. The sender starts it with
+  the highest open ask level: one line, a state and a count, no buttons ("Nothing needs you", "N waiting
+  on you", "Prod hurting"); tapping it opens the app. The sender starts it with
   push-to-start and updates it on the activity's own token (topic
   `com.lucianhymer.buzzvim.push-type.liveactivity`).
 - Time Sensitive alerts for hurting asks (category `ASK`: 👍 Go and 👎 Decline need the unlock, Open
@@ -166,7 +161,8 @@ Asks also come to the phone from aei's own sender (`host/ask-push.py` on infra-b
   the sender's `ASK_PUSH_CHANNEL`), signed by the logged-in key. The device token is the same one enrolled
   with the gateway; both senders push to it.
 - The open asks are the Control chip's open requests; an ask the watcher marked `ask-relayed` (you
-  answered an agent's ask in its thread) no longer flags (`needs.rs`, the sender's `needs_lucian`).
+  answered an agent's ask in its thread) no longer flags or shows there, nor does a closed one in the ask
+  topic's days (`needs.rs`, `control.rs`, the sender's `needs_lucian`).
 `ios/run-sim.sh` with `BUZZ_ALERTS_DEMO=1` runs the Live Activity locally on the simulator (hurting,
 then waiting, then ended, 30 s apart): `simctl push` can't start one.
 

@@ -1010,8 +1010,8 @@ mod tests {
         assert_eq!(days, [&elsewhere, &bare, &forged]);
     }
 
-    /// A closed ask leaves the ask topic's days; other topics' closed
-    /// notes stay.
+    /// A closed ask leaves the ask topic's days, its tile and its topic
+    /// row.
     #[test]
     fn a_closed_ask_leaves_the_topic_days() {
         let mut w = World::new();
@@ -1027,6 +1027,16 @@ mod tests {
             .map(|n| n.id.as_str())
             .collect();
         assert_eq!(days, [open.as_str()]);
+        // Both closed: off the tile and the topic rows too.
+        w.react(&op, &open, "👍", NOW - 50);
+        assert!(w.control.days("ask").is_empty());
+        let tiles = w.control.tiles("2027-01-15");
+        let tile = tiles.iter().find(|t| t.topic == "ask");
+        assert!(
+            tile.is_none_or(|t| t.latest_day.is_none() && t.open == 0),
+            "{tile:?}"
+        );
+        assert!(w.control.topics().iter().all(|t| t.topic != "ask"));
     }
 
     /// Every malformed ask is no row; a well-formed one beside them is.
