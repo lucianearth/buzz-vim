@@ -31,10 +31,8 @@ final class Push {
     /// The step a refresh is on, for the log when it fails.
     private var step = ""
 
-    /// A lease the relay took is in force: the Notifier posts no local
-    /// notifications then for watcher rows with a ping out, the push
-    /// covers those.
-    var live: Bool {
+    /// A lease the relay took is in force.
+    private var live: Bool {
         state.leased != nil && state.leaseExpires > Self.now()
     }
 

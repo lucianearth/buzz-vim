@@ -22,7 +22,8 @@ struct AskAttributes: ActivityAttributes {
         var what: String
         var action: String
         var cost: String
-        /// {action name: emoji}: a button posts the emoji as the owner's reaction.
+        /// {action name: emoji}, as the sender sends it; the card shows no
+        /// buttons, so nothing reads it.
         var actions: [String: String]
 
         enum CodingKeys: String, CodingKey {
@@ -46,29 +47,18 @@ enum Level {
         switch level {
         case "hurting": "flame.fill"
         case "waiting": "hourglass"
-        default: "info.circle.fill"
+        default: "checkmark.circle.fill"
         }
     }
 
-    static func label(_ level: String) -> String {
+    /// The card's one line: a state and a count. An fyi level reads as
+    /// nothing; `count` is ask-push's (it should count hurting and waiting
+    /// asks only, checklist 2ceeeceb).
+    static func headline(_ level: String, count: Int) -> String {
         switch level {
         case "hurting": "Prod hurting"
-        case "waiting": "Waiting on you"
-        case "fyi": "FYI"
-        default: "Nothing open"
+        case "waiting" where count > 0: "\(count) waiting on you"
+        default: "Nothing needs you"
         }
-    }
-
-    struct Choice: Identifiable {
-        let name: String
-        let emoji: String
-        var id: String { name }
-    }
-
-    /// Buttons in a stable order: go first, decline last, anything else between.
-    static func ordered(_ actions: [String: String]) -> [Choice] {
-        let rank = { (n: String) in n == "go" ? 0 : n == "decline" ? 2 : 1 }
-        return actions.map { Choice(name: $0.key, emoji: $0.value) }
-            .sorted { (rank($0.name), $0.name) < (rank($1.name), $1.name) }
     }
 }

@@ -89,6 +89,18 @@ pub struct Note {
 }
 
 impl Note {
+    /// Where a well-formed ask came from: its `link`, when that is a
+    /// message link into its own `channel`; None otherwise.
+    pub fn source_link(&self) -> Option<&str> {
+        self.ask_level()?;
+        let d = self.details.as_ref().ok()?;
+        let link = d["link"].as_str()?;
+        match crate::links::target(link) {
+            crate::links::Target::Message { channel, .. } if d["channel"] == channel => Some(link),
+            _ => None,
+        }
+    }
+
     /// A note that declares actions, unless it is a malformed ask: that is
     /// no request and no ask, an ordinary control note.
     pub fn is_request(&self) -> bool {
@@ -432,10 +444,19 @@ impl Board {
         best.into_values().collect()
     }
 
+    /// [`Board::latest`] as the pages show it: an ask only while it is
+    /// lucian's, open and not relayed ([`Board::open_requests`]).
+    fn shown(&self) -> Vec<&Note> {
+        self.latest()
+            .into_iter()
+            .filter(|n| !n.is_ask() || self.is_open(n))
+            .collect()
+    }
+
     /// The first screen: one row per topic, by name.
     pub fn topics(&self) -> Vec<TopicRow> {
         let mut by: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>, usize)> = BTreeMap::new();
-        for n in self.latest() {
+        for n in self.shown() {
             let e = by.entry(n.topic.clone()).or_default();
             e.0.insert(n.day.clone().unwrap_or_default());
             e.1.insert(n.source.clone().unwrap_or_default());
@@ -460,10 +481,10 @@ impl Board {
     }
 
     /// A topic's notes, newest day first, then by source, then newest
-    /// written (asks share a day and source).
+    /// written (asks share a day and source). Asks as [`Board::shown`].
     pub fn days(&self, topic: &str) -> Vec<&Note> {
         let mut v: Vec<&Note> = self
-            .latest()
+            .shown()
             .into_iter()
             .filter(|n| n.topic == topic)
             .collect();
@@ -1285,7 +1306,7 @@ impl Board {
     /// The overview's tiles: the known topics in their order, then any
     /// other topic by name. `today` ends the sparklines (YYYY-MM-DD).
     pub fn tiles(&self, today: &str) -> Vec<Tile> {
-        let latest = self.latest();
+        let latest = self.shown();
         let mut names: Vec<String> = KNOWN_TOPICS.iter().map(|s| s.to_string()).collect();
         let others: BTreeSet<&str> = latest
             .iter()
@@ -1381,15 +1402,21 @@ impl Board {
     /// (`superseded_by`) by a newer note for their day or a newer request
     /// from the same author, topic and source. An ask is open until its own
     /// close rule closes it ([`Board::ask_status`]); a malformed one is no
-    /// request ([`Note::is_request`]).
+    /// request ([`Note::is_request`]). An ask the watcher marked relayed
+    /// ([`Board::relayed`]) is no longer lucian's: it drops too.
     pub fn open_requests(&self) -> Vec<&Note> {
         let mut v: Vec<&Note> = self
             .notes
             .values()
-            .filter(|n| n.is_request() && self.status(n).status.as_deref() == Some("open"))
+            .filter(|n| n.is_request() && self.is_open(n))
             .collect();
         v.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
         v
+    }
+
+    /// Open ([`Board::status`]) and not relayed.
+    fn is_open(&self, n: &Note) -> bool {
+        self.status(n).status.as_deref() == Some("open") && !self.relayed(n)
     }
 
     /// The newest hooks/1 note (newest day, then newest written).

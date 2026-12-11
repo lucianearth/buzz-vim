@@ -8,28 +8,17 @@ import UserNotifications
 /// to this app with its own APNs key (APNS_TOPIC = this bundle id):
 /// - a Live Activity of the open asks (AlertsWidget), started by
 ///   push-to-start and updated with its own push token;
-/// - Time Sensitive alerts for hurting asks, category ASK, carrying `ask`,
-///   `actions` and `push_id` (NotificationService posts the receipt; the
-///   gateway's content-free wakes carry none of these).
+/// - Time Sensitive alerts for hurting asks, carrying `ask` and `push_id`
+///   (NotificationService posts the receipt; the gateway's content-free
+///   wakes carry none of these). No buttons: a tap opens the ask's source
+///   thread (`Notifier`), where lucian answers it, as its Control note
+///   page does.
 /// The open asks themselves are tab 0's ask rows (core needs.rs).
 enum Alerts {
-    /// At launch, before `didFinishLaunching` returns, so an action tapped
-    /// on a notification that launched the app reaches `Notifier`.
+    /// At launch, before `didFinishLaunching` returns, so a tap on a
+    /// notification that launched the app reaches `Notifier`.
     static func launch() {
-        let center = UNUserNotificationCenter.current()
-        center.delegate = Notifier.shared
-        // The ASK alert's buttons. The push carries the ask's own
-        // {action: emoji} (`actions`); go and decline are the actions asks
-        // declare. They sign as lucian, so only from an unlocked phone.
-        center.setNotificationCategories([UNNotificationCategory(
-            identifier: "ASK",
-            actions: [
-                UNNotificationAction(identifier: "go", title: "👍 Go", options: [.authenticationRequired]),
-                UNNotificationAction(identifier: "decline", title: "👎 Decline",
-                                     options: [.authenticationRequired, .destructive]),
-                UNNotificationAction(identifier: "open", title: "Open", options: [.foreground]),
-            ],
-            intentIdentifiers: [])])
+        UNUserNotificationCenter.current().delegate = Notifier.shared
         Task { @MainActor in Tokens.shared.start() }
         #if targetEnvironment(simulator)
         AlertsDemo.runIfAsked()
@@ -37,27 +26,19 @@ enum Alerts {
     }
 
     /// The ask an alert carries, if it is one of ask-push's (not the
-    /// gateway's, not a local one): its id and declared {action: emoji}.
-    static func ask(_ info: [AnyHashable: Any]) -> (id: String, actions: [String: String])? {
+    /// gateway's, not a local one): its id.
+    static func ask(_ info: [AnyHashable: Any]) -> String? {
         guard let id = info["ask"] as? String, AlertLink.isEventId(id) else { return nil }
-        return (id, info["actions"] as? [String: String] ?? [:])
+        return id
     }
 
-    /// The ask's note in #control (core control::DEFAULT_CHANNEL), where
-    /// Buzz Vim opens it.
-    static func link(_ ask: String) -> String {
-        "buzz://message?channel=ee7289a1-e875-43fd-9fdb-42aa5451be05&id=\(ask)"
-    }
-
-    /// A go/decline tapped on an ASK alert: the declared emoji as lucian's
-    /// reaction. iOS asked for the unlock first (`.authenticationRequired`).
-    static func answer(_ ask: (id: String, actions: [String: String]), action: String) async {
-        guard let emoji = ask.actions[action], !emoji.isEmpty, emoji.count <= 16 else { return }
-        do {
-            try await Answer.send(ask: ask.id, emoji: emoji)
-        } catch {
-            NSLog("buzz-vim alerts: answer %@ on %@ failed: %@", action, ask.id, "\(error)")
-        }
+    /// Where a tap on an ask's alert goes: its source thread (ControlNote.link,
+    /// core Note::source_link, as its note page opens) once #control is
+    /// loaded, else its note in #control (core control::DEFAULT_CHANNEL),
+    /// whose page links the thread.
+    static func link(_ ask: String, client: Client?) -> String {
+        client?.controlNote(id: ask)?.link
+            ?? "buzz://message?channel=ee7289a1-e875-43fd-9fdb-42aa5451be05&id=\(ask)"
     }
 }
 

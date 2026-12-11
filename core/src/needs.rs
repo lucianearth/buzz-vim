@@ -2,25 +2,22 @@
 //! only (messages, profiles, checklist records), so both apps show the same
 //! rows and nothing is a local flag.
 //!
-//! Needs an answer: channels the watcher says wait on him (stalled, waiting
-//! on lucian, waiting on release), a contested
-//! channel whose lists run, and people's @mentions and DMs he hasn't
-//! answered. Bots' @mentions don't count. A message row clears once he posts in its
-//! thread (in a DM: anywhere in it) after the message; a watch row once he
-//! posts anywhere in the channel after its ask (the watcher's rule; a
-//! release row only in its thread) or the record moves on; an item row once
-//! the record moves on.
+//! Needs an answer: open asks, a contested channel whose lists run, and
+//! people's @mentions and DMs he hasn't answered. Bots' @mentions don't
+//! count, and the watcher's state is no row of its own: a channel waits on
+//! him through an ask (aei stall-judge, 2026-12-11). A message row clears
+//! once he posts in its thread (in a DM: anywhere in it) after the message.
 //!
 //! Asks: each open ask (ask/1, a request note in #control) naming him as
 //! approver is a row by its level, ahead of the rest, until its own close
 //! rule closes it (`control::Board::status`) or the watcher marks it
-//! ask-relayed (he answered an agent's ask in its linked thread: aei
-//! ask-push `needs_lucian`, the Live Activity's list); his posts elsewhere
-//! never clear one.
+//! ask-relayed (`control::Board::open_requests`); his posts elsewhere
+//! never clear one. The row sits in the ask's source channel
+//! (`details.channel`) and opens its source thread (`details.link`).
 
 use std::collections::HashMap;
 
-use crate::checklist::{Checklists, WatchState};
+use crate::checklist::Checklists;
 use crate::control::{AskLevel, Board};
 use crate::model::{Message, Store};
 use crate::telemetry::Agents;
@@ -30,8 +27,6 @@ pub const HORIZON: u64 = crate::unread::HORIZON;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reason {
-    /// The watcher's state for the channel.
-    Watch(WatchState),
     /// Two or more lists claim the channel and one runs: the owner picks a
     /// driver. Their creators.
     Contested(Vec<String>),
@@ -39,7 +34,7 @@ pub enum Reason {
     Mention,
     /// A person wrote to him in a DM.
     Dm,
-    /// An open ask in #control, at its level.
+    /// An open ask (a note in #control), at its level.
     Ask(AskLevel),
 }
 
@@ -51,8 +46,8 @@ pub struct Row {
     pub who: String,
     /// One line.
     pub text: String,
-    /// When it started waiting: the message's time, the watch's `since`,
-    /// the item's last update.
+    /// When it started waiting: the message's or ask's time, the
+    /// contest's start.
     pub at: u64,
     /// The message to open at, if there is one.
     pub message: Option<String>,
@@ -78,7 +73,6 @@ impl Row {
     /// Short tag for the row's kind.
     pub fn label(&self) -> String {
         match &self.reason {
-            Reason::Watch(s) => s.label(),
             Reason::Contested(_) => "contested".into(),
             Reason::Mention => "mention".into(),
             Reason::Dm => "dm".into(),
@@ -92,7 +86,7 @@ impl Reason {
     pub fn ask_level(&self) -> Option<AskLevel> {
         match self {
             Reason::Ask(l) => Some(*l),
-            Reason::Watch(_) | Reason::Contested(_) | Reason::Mention | Reason::Dm => None,
+            Reason::Contested(_) | Reason::Mention | Reason::Dm => None,
         }
     }
 }
@@ -217,29 +211,36 @@ pub fn top_ask(rows: &[Row]) -> Option<AskLevel> {
 }
 
 /// One row per open ask on `control` that names `op` as an approver (only
-/// those can he close) and the watcher hasn't marked ask-relayed: by level
-/// (hurting first), then newest first.
+/// those can he close): by level (hurting first), then newest first. Its
+/// channel is the ask's source channel and it opens the source thread
+/// ([`crate::control::Note::source_link`]); without a usable link, the
+/// source channel itself.
 fn ask_rows(control: &Board, op: &str) -> Vec<Row> {
     let mut asks: Vec<(AskLevel, &crate::control::Note)> = control
         .open_requests()
         .into_iter()
         .filter(|n| n.approvers.iter().any(|a| a == op))
-        .filter(|n| !control.relayed(n))
         .filter_map(|n| Some((n.ask_level()?, n)))
         .collect();
     // Newest first already; the sort is stable.
     asks.sort_by_key(|(l, _)| std::cmp::Reverse(*l));
     asks.into_iter()
         .map(|(level, n)| {
-            let what = n.details.as_ref().ok().and_then(|d| d["what"].as_str());
+            // A well-formed ask has a string `what` and `channel`.
+            let d = n.details.as_ref().ok();
+            let field = |k: &str| d.and_then(|d| d[k].as_str()).unwrap_or_default();
+            let (message, thread) = match n.source_link().map(crate::links::target) {
+                Some(crate::links::Target::Message { id, thread, .. }) => (id, thread),
+                _ => (None, None),
+            };
             Row {
                 reason: Reason::Ask(level),
-                channel: control.channel.clone(),
+                channel: field("channel").to_string(),
                 who: n.author.clone(),
-                text: one_line(what.unwrap_or(&n.summary)),
+                text: one_line(field("what")),
                 at: n.created_at,
-                message: Some(n.id.clone()),
-                thread: None,
+                message,
+                thread,
                 key: format!("ask:{}", n.id),
             }
         })
@@ -267,98 +268,17 @@ pub fn rows(
             }
         }
     }
-    // Answered: he posted in that thread (a DM, or a row with no thread:
-    // anywhere in the channel) after `at`.
-    let answered = |channel: &str, thread: Option<&str>, at: u64| {
+    // Answered: he posted in that thread (in a DM: anywhere) after `at`.
+    let answered = |channel: &str, thread: &str, at: u64| {
         let dm = store.channels.get(channel).is_some_and(|c| c.is_dm);
         said.get(channel).is_some_and(|posts| {
             posts.iter().any(|m| {
-                m.created_at > at
-                    && (dm
-                        || thread.is_none()
-                        || m.root.as_deref() == thread
-                        || Some(m.id.as_str()) == thread)
+                m.created_at > at && (dm || m.root.as_deref() == Some(thread) || m.id == thread)
             })
         })
     };
     let mut out = vec![];
-    let mut pings: Vec<String> = vec![];
     for channel in lists.channels() {
-        let header = lists.header(channel);
-        let watch = lists.watch(channel);
-        // The go message is often a reply in a thread, not a root: open the
-        // thread it sits in, or the row lands on a one-message "thread".
-        let root_of = |id: String| {
-            store
-                .channels
-                .get(channel)
-                .and_then(|c| c.messages.get(&id))
-                .and_then(|m| m.root.clone())
-                .unwrap_or(id)
-        };
-        let thread = watch
-            .as_ref()
-            .and_then(|w| w.thread.clone())
-            .or_else(|| header.as_ref().and_then(|h| h.go.clone()))
-            .map(root_of);
-        if let Some(w) = watch.as_ref().filter(|w| w.state.needs_you()) {
-            let ping = w
-                .ping
-                .as_ref()
-                .and_then(|p| store.channels.get(channel).and_then(|c| c.messages.get(p)));
-            let at = w.since.unwrap_or(w.updated_at);
-            let anchor = ping.map_or(at, |m| m.created_at);
-            let thread = thread
-                .clone()
-                .or_else(|| ping.map(|m| m.root.clone().unwrap_or_else(|| m.id.clone())));
-            if let Some(p) = &w.ping {
-                pings.push(p.clone());
-            }
-            // An ask (stalled, waiting on him) clears on any post of his in
-            // the channel after it, in whatever thread: the watcher's own rule
-            // (aei stall-judge.py, `owner_spoke`), which re-judges only once
-            // the agent's turn goes quiet. A thread-only check kept a row up
-            // that the watcher would clear (lucian 2026-11-18,
-            // #data-round-nov). A release row waits on a card's thumb, not on
-            // talk, so only a post in its thread clears it (judgebot).
-            let scope = match w.state {
-                WatchState::WaitingOnRelease => thread.as_deref(),
-                _ => None,
-            };
-            if !answered(channel, scope, anchor) {
-                let detail = if !w.reason.trim().is_empty() {
-                    one_line(&w.reason)
-                } else {
-                    ping.map(|m| one_line(&m.content)).unwrap_or_default()
-                };
-                let label = w.state.label();
-                out.push(Row {
-                    reason: Reason::Watch(w.state.clone()),
-                    channel: channel.to_string(),
-                    who: header
-                        .as_ref()
-                        .map(|h| h.creator.clone())
-                        .or_else(|| ping.map(|m| m.author.clone()))
-                        .unwrap_or_default(),
-                    text: if detail.is_empty() {
-                        label.clone()
-                    } else {
-                        format!("{label}: {detail}")
-                    },
-                    at,
-                    message: w.ping.clone(),
-                    thread,
-                    // Stable across republishes that only bump nudges; a
-                    // new stall with neither ping nor since is a new key.
-                    key: format!(
-                        "watch:{channel}:{label}:{}",
-                        w.ping
-                            .clone()
-                            .unwrap_or_else(|| w.since.unwrap_or(w.began).to_string())
-                    ),
-                });
-            }
-        }
         let driver = lists.driver(channel);
         if driver.contested_running {
             let n = driver.contested.len();
@@ -392,13 +312,12 @@ pub fn rows(
                 || m.created_at < since
                 || !(dm || m.mentions.iter().any(|p| p == op))
                 || watchers.contains(&m.author)
-                || pings.contains(&m.id)
                 || is_bot(&m.author)
             {
                 continue;
             }
             let thread = m.root.clone().unwrap_or_else(|| m.id.clone());
-            if answered(id, Some(&thread), m.created_at) {
+            if answered(id, &thread, m.created_at) {
                 continue;
             }
             out.push(Row {
@@ -689,159 +608,13 @@ mod tests {
         assert!(w.rows().is_empty());
     }
 
+    /// The watcher's state is no row (2026-12-11): a channel waits on him
+    /// through an ask. Its ping is no mention row either.
     #[test]
-    fn a_watch_row_opens_the_thread_the_go_reply_sits_in() {
+    fn a_watch_record_makes_no_row() {
         let mut w = World::new();
-        let (op, bot) = (w.op.clone(), w.bot.clone());
-        let bk = World::pk(&bot);
-        let root = w.post(&op, CH, "how's it look?", None, None, NOW - 4000);
-        // The go is a reply in that thread, as it is when the operator says
-        // go mid-conversation.
-        let go = w.post(&op, CH, "yeah start a list", None, Some(&root), NOW - 3000);
-        w.record(
-            &bot,
-            30471,
-            format!("buzz-checklist/header/{CH}/{bk}"),
-            NOW - 2900,
-            serde_json::json!({"title": "t", "mode": "running", "go": go}),
-        );
-        // A watch record that names no thread: the row falls back to the go.
-        w.watch("stalled", NOW - 2800, None, None);
-        let r = w.rows();
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0].thread.as_deref(), Some(root.as_str()));
-    }
-
-    #[test]
-    fn watcher_asks_until_they_move() {
-        let mut w = World::new();
-        let (op, bot) = (w.op.clone(), w.bot.clone());
-        let bk = World::pk(&bot);
+        let (op, wk) = (w.op.clone(), w.watcher.clone());
         let root = w.post(&op, CH, "go", None, None, NOW - 4000);
-        let wk = w.watcher.clone();
-        let ping = w.post(
-            &wk,
-            CH,
-            "@lucian taskbot asks: which relay image?",
-            Some(&op),
-            Some(&root),
-            NOW - 600,
-        );
-        // The agent's own @mention of the same ask, in the same thread.
-        w.post(
-            &bot,
-            CH,
-            "@lucian which relay image?",
-            Some(&op),
-            Some(&root),
-            NOW - 700,
-        );
-        w.record(
-            &bot,
-            30471,
-            format!("buzz-checklist/header/{CH}/{bk}"),
-            NOW - 5000,
-            serde_json::json!({"title": "t", "mode": "running", "go": root}),
-        );
-        w.record(
-            &bot,
-            30470,
-            format!("buzz-checklist/item/{CH}/{bk}/000000a2"),
-            NOW - 640,
-            serde_json::json!({"text": "open one", "status": "open"}),
-        );
-        w.watch("waiting_on_lucian", NOW - 600, Some(&ping), Some(&root));
-        let r = w.rows();
-        // The watch row only; the ping and the agent's mention in that
-        // thread aren't rows of their own.
-        assert_eq!(keys(&r), ["waiting on lucian"]);
-        assert_eq!(r[0].text, "waiting on lucian: which relay image?");
-        assert_eq!(r[0].message.as_deref(), Some(ping.as_str()));
-        assert_eq!(r[0].who, bk);
-        assert_eq!(r[0].thread.as_deref(), Some(root.as_str()));
-        // The watcher moves on: its row goes.
-        w.watch("working", NOW - 5, None, Some(&root));
-        let r = w.rows();
-        // With no ask out, the agent's mention is no row either.
-        assert!(r.is_empty());
-    }
-
-    #[test]
-    fn republishing_keeps_row_keys_and_threadless_rows_clear() {
-        let mut w = World::new();
-        let (op, bot) = (w.op.clone(), w.bot.clone());
-        let bk = World::pk(&bot);
-        w.record(
-            &bot,
-            30471,
-            format!("buzz-checklist/header/{CH}/{bk}"),
-            NOW - 5000,
-            serde_json::json!({"title": "t", "mode": "running"}),
-        );
-        w.record(&bot, 30470, format!("buzz-checklist/item/{CH}/{bk}/000000a1"), NOW - 650,
-            serde_json::json!({"text": "migrate relay", "status": "parked", "parked_question": "tonight?"}));
-        let wk = w.watcher.clone();
-        let watch = |w: &mut World, at: u64| {
-            w.record(
-                &wk,
-                30472,
-                format!("buzz-checklist/watch/{CH}"),
-                at,
-                serde_json::json!({"state": "stalled", "nudges": at}),
-            );
-        };
-        watch(&mut w, NOW - 600);
-        let before: Vec<String> = w.rows().iter().map(|r| r.key.clone()).collect();
-        assert_eq!(before.len(), 1, "a legacy parked item makes no row");
-        // A nudge bump and a details edit: same asks, same keys.
-        watch(&mut w, NOW - 300);
-        w.record(&bot, 30470, format!("buzz-checklist/item/{CH}/{bk}/000000a1"), NOW - 290,
-            serde_json::json!({"text": "migrate relay", "details": "more", "status": "parked", "parked_question": "tonight?"}));
-        let after: Vec<String> = w.rows().iter().map(|r| r.key.clone()).collect();
-        assert_eq!(
-            before.iter().collect::<std::collections::HashSet<_>>(),
-            after.iter().collect::<std::collections::HashSet<_>>()
-        );
-        // No thread anywhere: a top-level answer in the channel clears the watch row.
-        w.post(&op, CH, "nightly", None, None, NOW - 100);
-        assert!(w.rows().is_empty());
-    }
-
-    #[test]
-    fn a_new_stall_without_ping_or_since_gets_a_new_key() {
-        let mut w = World::new();
-        let wk = w.watcher.clone();
-        let watch = |w: &mut World, state: &str, at: u64| {
-            w.record(
-                &wk,
-                30472,
-                format!("buzz-checklist/watch/{CH}"),
-                at,
-                serde_json::json!({"state": state, "nudges": at}),
-            );
-        };
-        let key = |w: &World| w.rows().first().map(|r| r.key.clone());
-        watch(&mut w, "stalled", NOW - 900);
-        let first = key(&w).unwrap();
-        // A nudge: the same stall.
-        watch(&mut w, "stalled", NOW - 800);
-        assert_eq!(key(&w).as_ref(), Some(&first));
-        // Working again, then stalled again: a new row.
-        watch(&mut w, "working", NOW - 700);
-        assert_eq!(key(&w), None);
-        watch(&mut w, "stalled", NOW - 600);
-        let second = key(&w).unwrap();
-        assert_ne!(second, first);
-        watch(&mut w, "stalled", NOW - 500);
-        assert_eq!(key(&w), Some(second));
-    }
-
-    #[test]
-    fn answering_the_ping_in_its_thread_clears_the_watch_row() {
-        let mut w = World::new();
-        let op = w.op.clone();
-        let root = w.post(&op, CH, "go", None, None, NOW - 4000);
-        let wk = w.watcher.clone();
         let ping = w.post(
             &wk,
             CH,
@@ -850,40 +623,13 @@ mod tests {
             Some(&root),
             NOW - 600,
         );
-        w.watch("stalled", NOW - 900, Some(&ping), Some(&root));
-        w.watch("waiting_on_release", NOW - 600, Some(&ping), Some(&root));
-        let r = w.rows();
-        assert_eq!(keys(&r), ["waiting on release"]);
-        assert_eq!(r[0].at, NOW - 600);
-        w.post(&op, CH, "released", None, Some(&root), NOW - 60);
-        assert!(w.rows().is_empty());
-    }
-
-    #[test]
-    fn a_post_anywhere_in_the_channel_after_the_ask_clears_the_watch_row() {
-        let mut w = World::new();
-        let op = w.op.clone();
-        let root = w.post(&op, CH, "go", None, None, NOW - 4000);
-        let other = w.post(&op, CH, "another thread", None, None, NOW - 3000);
-        let wk = w.watcher.clone();
-        let ping = w.post(
-            &wk,
-            CH,
-            "@lucian one more card",
-            Some(&op),
-            Some(&root),
-            NOW - 600,
-        );
-        w.watch("waiting_on_lucian", NOW - 600, Some(&ping), Some(&root));
-        // His post in another thread before the ask doesn't answer it.
-        assert_eq!(keys(&w.rows()), ["waiting on lucian"]);
-        // After the ask, in another thread: answered, as the watcher counts it.
-        w.post(&op, CH, "catch me up", None, Some(&other), NOW - 60);
-        assert!(w.rows().is_empty());
-        // A release row waits on a thumb: talk elsewhere doesn't clear it.
-        w.watch("waiting_on_release", NOW - 30, Some(&ping), Some(&root));
-        w.post(&op, CH, "status?", None, Some(&other), NOW - 10);
-        assert_eq!(keys(&w.rows()), ["waiting on release"]);
+        for (i, state) in ["stalled", "waiting_on_lucian", "waiting_on_release"]
+            .into_iter()
+            .enumerate()
+        {
+            w.watch(state, NOW - 600 + i as u64, Some(&ping), Some(&root));
+            assert!(w.rows().is_empty(), "{state}");
+        }
     }
 
     /// No parking (lucian 2026-10-20): the driver's legacy parked item is
@@ -1037,7 +783,10 @@ mod tests {
             (r[0].who.as_str(), r[0].at),
             (World::pk(&bot).as_str(), NOW - 600)
         );
-        assert_eq!(r[0].link(), format!("buzz://message?channel={CTL}&id={id}"));
+        // Its source channel, opening the source channel (the link names
+        // no message).
+        assert_eq!(r[0].channel, CH);
+        assert_eq!(r[0].link(), format!("buzz://message?channel={CH}"));
         // He posts elsewhere (the source channel, #control itself): it stays.
         w.post(&op, CH, "on it", None, None, NOW - 500);
         w.post(&op, CTL, "unrelated", None, None, NOW - 500);
@@ -1243,6 +992,51 @@ mod tests {
             got,
             [&elsewhere, &bare, &forged].map(|id| format!("ask:{id}"))
         );
+        // The Control page hides it too: off the open requests and the
+        // ask topic's days.
+        let open: Vec<&str> = w
+            .control
+            .open_requests()
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(open, [&elsewhere, &bare, &forged]);
+        let days: Vec<&str> = w
+            .control
+            .days("ask")
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(days, [&elsewhere, &bare, &forged]);
+    }
+
+    /// A closed ask leaves the ask topic's days, its tile and its topic
+    /// row.
+    #[test]
+    fn a_closed_ask_leaves_the_topic_days() {
+        let mut w = World::new();
+        let (op, bot) = (w.op.clone(), w.bot.clone());
+        let id = w.ask(&bot, "waiting", "Ship it?", NOW - 600);
+        let open = w.ask(&bot, "fyi", "Heads up", NOW - 500);
+        assert_eq!(w.control.days("ask").len(), 2);
+        w.react(&op, &id, "👍", NOW - 100);
+        let days: Vec<&str> = w
+            .control
+            .days("ask")
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(days, [open.as_str()]);
+        // Both closed: off the tile and the topic rows too.
+        w.react(&op, &open, "👍", NOW - 50);
+        assert!(w.control.days("ask").is_empty());
+        let tiles = w.control.tiles("2027-01-15");
+        let tile = tiles.iter().find(|t| t.topic == "ask");
+        assert!(
+            tile.is_none_or(|t| t.latest_day.is_none() && t.open == 0),
+            "{tile:?}"
+        );
+        assert!(w.control.topics().iter().all(|t| t.topic != "ask"));
     }
 
     /// Every malformed ask is no row; a well-formed one beside them is.
@@ -1285,5 +1079,54 @@ mod tests {
         let r = w.rows();
         assert_eq!(keys(&r), ["fyi"]);
         assert_eq!(r[0].key, format!("ask:{id}"));
+    }
+
+    /// An ask's row sits in its source channel and opens its source thread
+    /// (`details.link`), not #control. A link into another channel, or not
+    /// a message link, opens the source channel.
+    #[test]
+    fn an_ask_row_opens_its_source_thread() {
+        let mut w = World::new();
+        let (bot, op) = (w.bot.clone(), World::pk(&w.op));
+        let d = |link: String| {
+            serde_json::json!({"level": "waiting", "what": "Merge it?", "do": "say go",
+                "cost": "c", "channel": CH, "link": link})
+        };
+        let id = w.ask_raw(
+            &bot,
+            &op,
+            &d(format!("buzz://message?channel={CH}&id=m1&thread=r1")),
+            true,
+            NOW - 600,
+        );
+        let r = w.rows();
+        assert_eq!(r[0].key, format!("ask:{id}"));
+        assert_eq!(
+            (
+                r[0].channel.as_str(),
+                r[0].message.as_deref(),
+                r[0].thread.as_deref()
+            ),
+            (CH, Some("m1"), Some("r1"))
+        );
+        assert_eq!(
+            r[0].link(),
+            format!("buzz://message?channel={CH}&id=m1&thread=r1")
+        );
+        let n = w.control.note(&id).unwrap().clone();
+        assert_eq!(
+            n.source_link(),
+            Some(format!("buzz://message?channel={CH}&id=m1&thread=r1").as_str())
+        );
+        for link in [format!("buzz://message?channel={DM}&id=m2"), "l".into()] {
+            let mut w = World::new();
+            let op = World::pk(&w.op);
+            w.ask_raw(&bot, &op, &d(link), true, NOW - 600);
+            let r = w.rows();
+            assert_eq!(
+                (r[0].channel.as_str(), r[0].link()),
+                (CH, format!("buzz://message?channel={CH}"))
+            );
+        }
     }
 }

@@ -47,16 +47,3 @@ enum AlertLink {
         s.utf8.count == 64 && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 }
-
-/// lucian's answer on an ask: the action's emoji as his reaction on it, which
-/// closes it everywhere (aei ask-watch's close rule).
-enum Answer {
-    static func send(ask: String, emoji: String) async throws {
-        #if targetEnvironment(simulator)
-        // The BUZZ_ALERTS_DEMO activity's asks (AlertsDemo.swift) aren't on the relay.
-        if ask.hasPrefix("demo-") { return NSLog("buzz-vim alerts demo: answered %@ with %@", ask, emoji) }
-        #endif
-        let l = try AlertLink.login()
-        _ = try await alertReact(relayUrl: l.relay, secret: l.secret, authTag: l.authTag, target: ask, emoji: emoji)
-    }
-}

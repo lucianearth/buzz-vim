@@ -8,13 +8,14 @@
 //! `#h`); else a list makes it ideating; else ideating once the
 //! owner has @mentioned a bot there, otherwise off. DMs are always off.
 //!
-//! Needs you: running, the watcher says so (tab 0's watch rows) or the
-//! wrap-up just finished; ideating, a bot posted after the owner and no
-//! agent is working there. A person's mention or DM is 📣; 🚩 outranks it.
-//! Both clear once the owner posts (or types) there, except a watcher row,
-//! which clears when he answers its ping (needs::rows), and a contested
-//! one, which clears when he picks a driver. Off channels and DMs keep 📣
-//! only.
+//! Needs you: an open ask from the channel (tab 0's ask rows), a contested
+//! running list, a wrap-up that just finished, or, ideating, a bot posted
+//! after the owner and no agent is working there. The watcher's state alone
+//! flags nothing: a channel waits on him through an ask. A person's mention
+//! or DM is 📣; 🚩 outranks it. Both clear once the owner posts (or types)
+//! there, except an ask, which clears by its close rule, and a contested
+//! row, which clears when he picks a driver. Off channels and DMs keep 📣
+//! and those two.
 
 use std::collections::HashMap;
 
@@ -434,13 +435,10 @@ pub fn tab(w: &World, channel: &str) -> Tab {
         .filter_map(|r| match r.reason {
             // 📣 clears once he has been back to the channel.
             Reason::Mention | Reason::Dm => (r.at > back).then_some((Flag::Mention, r.at)),
-            // A watch row's `at` is the stall's `since`, which can predate
-            // his last post; needs::rows already cleared it if he answered
-            // the ping, a contested row stays until he picks a driver, and
-            // an ask (in #control) until its close rule closes it.
-            Reason::Watch(_) | Reason::Contested(_) | Reason::Ask(_) => {
-                Some((Flag::NeedsYou, r.at))
-            }
+            // A contested row stays until he picks a driver, and an ask
+            // (its row sits in its source channel) until its close rule
+            // closes it.
+            Reason::Contested(_) | Reason::Ask(_) => Some((Flag::NeedsYou, r.at)),
         })
         .collect();
     if let Some(at) = wrap_up_done(w.lists, channel).filter(|at| *at > back) {
@@ -462,8 +460,8 @@ pub fn tab(w: &World, channel: &str) -> Tab {
     if mode == ChanMode::Off {
         flags.retain(|(f, _)| *f == Flag::Mention);
         // A contested channel has no header, so it can read Off; its 🚩
-        // stays until he picks a driver. #control has no list either: an
-        // open ask's 🚩 stays.
+        // stays until he picks a driver. An ask's source channel may have
+        // no list: an open ask's 🚩 stays.
         flags.extend(
             w.rows
                 .iter()
@@ -516,6 +514,7 @@ mod tests {
         bot: Keys,
         watcher: Keys,
         working: bool,
+        control: crate::control::Board,
     }
 
     fn pk(k: &Keys) -> String {
@@ -561,6 +560,7 @@ mod tests {
                 bot,
                 watcher,
                 working: false,
+                control: crate::control::Board::default(),
             }
         }
 
@@ -623,13 +623,7 @@ mod tests {
         fn tab(&self, ch: &str) -> Tab {
             let bots = [pk(&self.bot), pk(&self.watcher)];
             let is_bot = |p: &str| bots.iter().any(|b| b == p);
-            let rows = crate::needs::rows(
-                &self.store,
-                &self.lists,
-                &crate::control::Board::default(),
-                is_bot,
-                NOW,
-            );
+            let rows = crate::needs::rows(&self.store, &self.lists, &self.control, is_bot, NOW);
             tab(
                 &World {
                     store: &self.store,
@@ -738,10 +732,12 @@ mod tests {
         assert_eq!(t.tab(CH).flag, None);
     }
 
+    /// Running, the watcher's stall alone flags nothing (2026-12-11): an
+    /// open ask from the channel does, as a finished wrap-up does.
     #[test]
-    fn running_flags_on_the_watcher_and_on_a_finished_wrap_up() {
+    fn running_flags_on_an_ask_and_on_a_finished_wrap_up() {
         let mut t = T::new();
-        let (op, w) = (t.op.clone(), t.watcher.clone());
+        let (op, w, bot) = (t.op.clone(), t.watcher.clone(), t.bot.clone());
         t.post(&op, CH, None, NOW - 200);
         t.list("running", NOW - 150);
         t.wrap_up("open", NOW - 150);
@@ -757,16 +753,49 @@ mod tests {
             30472,
             format!("buzz-checklist/watch/{CH}"),
             NOW - 100,
-            json!({"state": "stalled", "since": NOW - 100}),
+            json!({"state": "waiting_on_lucian", "since": NOW - 100}),
         );
-        assert_eq!(t.tab(CH).flag, Some((Flag::NeedsYou, NOW - 100)));
-        t.record(
-            &w,
-            30472,
-            format!("buzz-checklist/watch/{CH}"),
+        assert_eq!(t.tab(CH).flag, None);
+        // An ask in #control from this channel: its 🚩 is here, and his
+        // post here doesn't clear it.
+        let d = json!({"level": "waiting", "what": "w", "do": "d", "cost": "c",
+            "channel": CH, "link": format!("buzz://message?channel={CH}")});
+        let ctl = t.control.channel.clone();
+        let ask = sign(
+            &bot,
+            EventBuilder::new(
+                Kind::Custom(9),
+                format!("ask\n\n{}\n{d}\n```", crate::control::DETAILS_FENCE),
+            )
+            .tags(
+                [
+                    vec!["h".to_string(), ctl.clone()],
+                    vec!["control-topic".into(), "ask".into()],
+                    vec!["control-action".into(), "go".into(), "👍".into()],
+                    vec!["control-approver".into(), pk(&op)],
+                ]
+                .map(|t| Tag::parse(t).unwrap()),
+            ),
             NOW - 90,
-            json!({"state": "working", "since": NOW - 90}),
         );
+        assert!(t.control.apply(&ask));
+        t.post(&op, CH, None, NOW - 85);
+        assert_eq!(t.tab(CH).flag, Some((Flag::NeedsYou, NOW - 90)));
+        assert_eq!(t.tab(&ctl).flag, None);
+        let close = sign(
+            &bot,
+            EventBuilder::new(Kind::Custom(9), "done").tags(
+                [
+                    vec!["h".to_string(), ctl],
+                    vec!["e".into(), ask.id.to_hex(), "".into(), "root".into()],
+                    vec!["control-status".into(), "closed".into(), "withdrawn".into()],
+                ]
+                .map(|t| Tag::parse(t).unwrap()),
+            ),
+            NOW - 80,
+        );
+        assert!(t.control.apply(&close));
+        assert_eq!(t.tab(CH).flag, None);
         t.wrap_up("done", NOW - 60);
         assert_eq!(wrap_up_done(&t.lists, CH), None, "still running");
         t.list("ideating", NOW - 59);
@@ -781,25 +810,6 @@ mod tests {
         );
         t.post(&op, CH, None, NOW - 10);
         assert_eq!(t.tab(CH).flag, None);
-    }
-
-    #[test]
-    fn a_stall_older_than_his_last_post_still_flags_until_he_answers_the_ping() {
-        // Review 977beced: the watch row's `at` is the stall's `since`; his
-        // post elsewhere after it, before the ping, must not hide the 🚩.
-        let mut t = T::new();
-        let (op, w) = (t.op.clone(), t.watcher.clone());
-        t.list("running", NOW - 150);
-        t.post(&op, CH, None, NOW - 80);
-        let ping = t.post(&w, CH, Some(&op), NOW - 50);
-        t.record(
-            &w,
-            30472,
-            format!("buzz-checklist/watch/{CH}"),
-            NOW - 50,
-            json!({"state": "stalled", "since": NOW - 100, "ping": ping}),
-        );
-        assert_eq!(t.tab(CH).flag, Some((Flag::NeedsYou, NOW - 100)));
     }
 
     #[test]
