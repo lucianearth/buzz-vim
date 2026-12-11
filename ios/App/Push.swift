@@ -31,6 +31,11 @@ final class Push {
     /// The step a refresh is on, for the log when it fails.
     private var step = ""
 
+    /// A lease the relay took is in force.
+    private var live: Bool {
+        state.leased != nil && state.leaseExpires > Self.now()
+    }
+
     private static func now() -> Int64 { Int64(Date().timeIntervalSince1970) }
 
     /// From the app delegate (main thread).
