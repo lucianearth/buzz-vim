@@ -1,5 +1,4 @@
 import ActivityKit
-import AppIntents
 import SwiftUI
 import WidgetKit
 
@@ -8,10 +7,10 @@ struct AlertsWidgets: WidgetBundle {
     var body: some Widget { AskActivity() }
 }
 
-/// The Lock Screen card, in the highest open level's color: one header row
-/// (glyph, level, count once), then the top ask's "what" on one line with its
-/// buttons beside it. Tapping the card opens Buzz Vim, whose tab 0 lists
-/// every open ask. The expanded Dynamic Island shows the same content.
+/// The Lock Screen card, in the highest open level's color: a state and a
+/// count, no buttons ("Nothing needs you", "N waiting on you", "Prod
+/// hurting"). Tapping the card opens Buzz Vim, whose tab 0 lists every open
+/// ask. The expanded Dynamic Island shows the same line.
 struct AskActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: AskAttributes.self) { context in
@@ -49,70 +48,26 @@ struct Dot: View {
     }
 }
 
-/// Header row, then the top ask's line and buttons. On the Lock Screen the
-/// card is the level's color with white type; in the island (black) the
-/// header takes the level's color instead.
+/// One line: glyph and state. On the Lock Screen the card is the level's
+/// color with white type; in the island (black) the line takes the level's
+/// color instead.
 struct Card: View {
     let state: AskAttributes.ContentState
     let island: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                if island {
-                    Dot(level: state.level)
-                } else {
-                    Image(systemName: Level.glyph(state.level)).font(.subheadline.bold())
-                }
-                Text("\(Level.label(state.level)) · \(state.count)")
-                    .font(.headline).monospacedDigit().lineLimit(1)
-                    .foregroundStyle(island ? Level.color(state.level) : .white)
-                Spacer(minLength: 0)
+        HStack(spacing: 6) {
+            if island {
+                Dot(level: state.level)
+            } else {
+                Image(systemName: Level.glyph(state.level)).font(.subheadline.bold())
             }
-            if let top = state.asks.first {
-                // Buttons beside the line when they fit next to at least
-                // ~120 pt of it; otherwise on their own row. Never clipped.
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        what(top).frame(idealWidth: 120, maxWidth: .infinity, alignment: .leading)
-                        Buttons(ask: top, fill: fill)
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        what(top)
-                        Buttons(ask: top, fill: fill)
-                    }
-                }
-            }
+            Text(Level.headline(state.level, count: state.count))
+                .font(.headline).monospacedDigit().lineLimit(1)
+                .foregroundStyle(island ? Level.color(state.level) : .white)
+            Spacer(minLength: 0)
         }
         .foregroundStyle(.white)
-    }
-
-    private var fill: Color { island ? Level.color(state.level).opacity(0.35) : .white.opacity(0.25) }
-
-    private func what(_ ask: AskAttributes.Ask) -> some View {
-        Text(ask.what).font(.subheadline).lineLimit(1).truncationMode(.tail)
-    }
-}
-
-/// The ask's declared actions as small capsule buttons (go, then others,
-/// then decline), each at its natural width.
-struct Buttons: View {
-    let ask: AskAttributes.Ask
-    let fill: Color
-
-    var body: some View {
-        HStack(spacing: 6) {
-            ForEach(Level.ordered(ask.actions)) { a in
-                Button(intent: AnswerAsk(ask: ask.id, emoji: a.emoji)) {
-                    Text("\(a.emoji) \(a.name)")
-                        .font(.caption.bold()).lineLimit(1)
-                        .padding(.horizontal, 10).padding(.vertical, 6)
-                        .background(Capsule().fill(fill))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .fixedSize()
     }
 }
 
@@ -132,6 +87,7 @@ private extension AskAttributes.ContentState {
 } contentStates: {
     AskAttributes.ContentState.preview("hurting")
     AskAttributes.ContentState.preview("waiting")
+    AskAttributes.ContentState(level: "none", count: 0, asks: [])
 }
 
 #Preview("Island expanded", as: .dynamicIsland(.expanded), using: AskAttributes(owner: "demo")) {
@@ -139,5 +95,6 @@ private extension AskAttributes.ContentState {
 } contentStates: {
     AskAttributes.ContentState.preview("hurting")
     AskAttributes.ContentState.preview("waiting")
+    AskAttributes.ContentState(level: "none", count: 0, asks: [])
 }
 #endif

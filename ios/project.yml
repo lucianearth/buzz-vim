@@ -97,8 +97,8 @@ targets:
         CODE_SIGN_ENTITLEMENTS: NotificationService.entitlements
         ENABLE_USER_SCRIPT_SANDBOXING: NO
   # The asks' Live Activity and Dynamic Island (checklist d2b68f40, folded
-  # in from the Buzz Alerts app): colored by the highest open ask level, with
-  # go/decline buttons (AnswerAsk, run in the app). Pushes come from aei
+  # in from the Buzz Alerts app): colored by the highest open ask level, a
+  # state and a count, no buttons (checklist 2ceeeceb). Pushes come from aei
   # host/ask-push.py on infra-box (APNS_TOPIC = com.lucianhymer.buzzvim; the
   # Live Activity topic is com.lucianhymer.buzzvim.push-type.liveactivity).
   AlertsWidget:
@@ -122,5 +122,3 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.lucianhymer.buzzvim.AlertsWidget
         TARGETED_DEVICE_FAMILY: "1"
-        # AnswerAsk's perform runs in the app; here it is only its parameters.
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) ALERTS_WIDGET
