@@ -288,8 +288,12 @@ pub struct ControlNote {
     pub details_error: Option<String>,
     /// Files on the note, by name.
     pub files: Vec<String>,
-    /// `buzz://` link to the note in its channel.
+    /// `buzz://` link: a well-formed ask's source thread
+    /// ([`Note::source_link`]), else the note in its channel.
     pub link: String,
+    /// What opening `link` does, for its button: "open thread" or
+    /// "open in #control".
+    pub link_label: String,
 }
 
 fn glyph(h: Health) -> &'static str {
@@ -757,7 +761,16 @@ pub(crate) fn note(
                     .unwrap_or_else(|| m.url.rsplit('/').next().unwrap_or("file").to_string())
             })
             .collect(),
-        link: format!("buzz://message?channel={}&id={}", board.channel, n.id),
+        link: n.source_link().map_or_else(
+            || format!("buzz://message?channel={}&id={}", board.channel, n.id),
+            str::to_string,
+        ),
+        link_label: if n.source_link().is_some() {
+            "open thread"
+        } else {
+            "open in #control"
+        }
+        .into(),
     }
 }
 
@@ -1565,5 +1578,47 @@ mod tests {
         assert_eq!(control_value_label(12.4, ControlUnit::Ratio), "12");
         assert_eq!(age(NOW - 59, NOW), "0m");
         assert_eq!(age(NOW - 3 * 86_400, NOW), "3d");
+    }
+
+    /// An ask's page opens its source thread (`details.link`), not
+    /// #control; without a usable link, the note in #control.
+    #[test]
+    fn an_ask_page_opens_its_source_thread() {
+        let k = Keys::generate();
+        let src = "2130646b-d6c8-4ec3-93e3-36f77bee1a37";
+        let mut b = Board::new(CH);
+        let ask = |link: &str, at: u64| {
+            let d = json!({"level": "waiting", "what": "w", "do": "d", "cost": "c",
+                "channel": src, "link": link});
+            note_ev(
+                &k,
+                "ask",
+                "ask/1",
+                TODAY,
+                "taskbot",
+                at,
+                &d,
+                &[vec![TAG_ACTION, "go", "👍"], vec![TAG_STATUS, "open"]],
+            )
+        };
+        let thread = format!("buzz://message?channel={src}&id=m1&thread=r1");
+        let good = ask(&thread, NOW - 20);
+        let bad = ask("l", NOW - 10);
+        b.apply(&good);
+        b.apply(&bad);
+        let page = |e: &Event| note(&b, b.note(&e.id.to_hex()).unwrap(), "", &|s| s.into(), NOW);
+        let p = page(&good);
+        assert_eq!(
+            (p.link.as_str(), p.link_label.as_str()),
+            (thread.as_str(), "open thread")
+        );
+        let p = page(&bad);
+        assert_eq!(
+            (p.link, p.link_label.as_str()),
+            (
+                format!("buzz://message?channel={CH}&id={}", bad.id.to_hex()),
+                "open in #control"
+            )
+        );
     }
 }

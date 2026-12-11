@@ -472,18 +472,11 @@ pub struct LoopStatus {
     pub contested: Option<String>,
 }
 
-/// A Needs-you row (see `buzz_vim_core::needs`): what the local
-/// notifications post.
+/// A Needs-you row (see `buzz_vim_core::needs`).
 #[derive(uniffi::Record, Clone)]
 pub struct NeedRow {
     /// Stable while the row stands for the same thing: notifications go by it.
     pub key: String,
-    /// The watcher flagged it: the only rows that notify (push and local).
-    pub watcher: bool,
-    /// A watcher row with its ping out: the push lease wakes the phone for
-    /// that message, so a live lease covers it. Other watcher rows notify
-    /// locally even then.
-    pub pushed: bool,
     /// "#name", or "@name" for a DM.
     pub channel_label: String,
     /// Whoever asks; "watcher" for the watcher alone.
@@ -1107,8 +1100,6 @@ impl Client {
         e.needs_rows()
             .into_iter()
             .map(|r| NeedRow {
-                watcher: matches!(r.reason, needs::Reason::Watch(_)),
-                pushed: matches!(r.reason, needs::Reason::Watch(_)) && r.message.is_some(),
                 channel_label: e.label(&r.channel),
                 who_name: if let needs::Reason::Contested(c) = &r.reason {
                     let names: Vec<String> = c.iter().map(|c| e.store.name_of(c)).collect();
@@ -3615,7 +3606,6 @@ mod tests {
         let rows = c.needs_you();
         assert_eq!(rows.len(), 1);
         let r = &rows[0];
-        assert!(!r.watcher);
         assert_eq!(r.channel_label, "#beacon");
         assert_eq!(r.text, "@lucian ship it?");
         assert!(c.follow(r.link.clone()).is_some_and(|f| f.channel == ch));
@@ -3845,12 +3835,9 @@ mod tests {
         let s = c.loop_status(ch.into()).unwrap();
         assert!(s.running && s.needs_you);
         assert_eq!(s.watch.as_deref(), Some("stalled"));
-        // A stall with no ping: no push covers it, so it notifies locally.
-        let rows = c.needs_you();
-        assert!(
-            rows.iter()
-                .any(|r| r.watcher && !r.pushed && r.text.starts_with("stalled"))
-        );
+        // The watcher's stall alone is no Needs-you row: a channel waits
+        // on him through an ask.
+        assert!(c.needs_you().is_empty());
         assert_eq!((s.open, s.done, s.crashes_today), (2, 1, 1));
         assert!(c.loop_status("other".into()).is_none());
     }

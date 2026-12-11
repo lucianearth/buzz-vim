@@ -833,7 +833,7 @@ private struct NotePage: View {
             ForEach(n.files, id: \.self) { f in
                 Text("▣ \(f)").font(.small).foregroundStyle(theme.muted)
             }
-            Button("open in #control") { open(n.link) }
+            Button(n.linkLabel) { open(n.link) }
                 .font(.chip)
                 .foregroundStyle(theme.link)
         }
