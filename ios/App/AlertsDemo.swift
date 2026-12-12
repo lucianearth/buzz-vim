@@ -15,32 +15,15 @@ enum AlertsDemo {
         Task { await run() }
     }
 
-    private static func ask(_ id: String, _ level: String, _ what: String) -> AskAttributes.Ask {
-        AskAttributes.Ask(id: id, level: level, what: what, action: "Say go to restart it",
-                          cost: "Users see errors until it's back",
-                          actions: ["go": "👍", "decline": "👎"])
-    }
-
     private static func run() async {
-        // Five open asks and a top "what" too long for one line, so a
-        // screenshot shows the count once and the line truncated.
-        let hurting = AskAttributes.ContentState(level: "hurting", count: 5, asks: [
-            ask("demo-1", "hurting", "Demo: relay is down on prod and every client is getting connection errors"),
-            ask("demo-2", "waiting", "Demo: merge the login fix?"),
-            ask("demo-3", "fyi", "Demo: nightly backup finished"),
-        ])
-        let waiting = AskAttributes.ContentState(level: "waiting", count: 5, asks: [
-            ask("demo-2", "waiting", "Demo: merge the login fix so lucian can sign in from the new phone again?"),
-            ask("demo-3", "fyi", "Demo: nightly backup finished"),
-        ])
+        let hurting = AskAttributes.ContentState(level: "hurting", count: 5)
+        let waiting = AskAttributes.ContentState(level: "waiting", count: 5)
         // Let the scene come to the foreground first: a request from the
         // background is refused.
         try? await Task.sleep(for: .seconds(2))
         // A stray first, as a second push-to-start would leave: Tokens ends
         // it when the real one appears, so one card is left.
-        let stray = AskAttributes.ContentState(level: "waiting", count: 3, asks: [
-            ask("demo-0", "waiting", "Demo: a stray card that should be ended"),
-        ])
+        let stray = AskAttributes.ContentState(level: "waiting", count: 3)
         let a: Activity<AskAttributes>
         do {
             let s = try Activity.request(attributes: AskAttributes(owner: "demo"),
@@ -61,7 +44,7 @@ enum AlertsDemo {
         await a.update(ActivityContent(state: waiting, staleDate: nil))
         NSLog("buzz-vim alerts demo: updated %@ (waiting, 5)", a.id)
         try? await Task.sleep(for: .seconds(phase))
-        await a.end(ActivityContent(state: AskAttributes.ContentState(level: "none", count: 0, asks: []), staleDate: nil),
+        await a.end(ActivityContent(state: AskAttributes.ContentState(level: "none", count: 0), staleDate: nil),
                     dismissalPolicy: .immediate)
         NSLog("buzz-vim alerts demo: ended %@", a.id)
     }

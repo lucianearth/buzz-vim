@@ -8,28 +8,13 @@ import SwiftUI
 struct AskAttributes: ActivityAttributes {
     var owner: String
 
+    /// Only the level and the count: the card shows nothing else. Other
+    /// keys are ignored, so the `asks` that older senders send (build 60
+    /// and earlier decode it) does no harm.
     struct ContentState: Codable, Hashable {
         /// The highest open level: "hurting", "waiting", "fyi"; "none" on the end push.
         var level: String
         var count: Int
-        /// The top three, most urgent first.
-        var asks: [Ask]
-    }
-
-    struct Ask: Codable, Hashable, Identifiable {
-        var id: String
-        var level: String
-        var what: String
-        var action: String
-        var cost: String
-        /// {action name: emoji}, as the sender sends it; the card shows no
-        /// buttons, so nothing reads it.
-        var actions: [String: String]
-
-        enum CodingKeys: String, CodingKey {
-            case id, level, what, cost, actions
-            case action = "do"
-        }
     }
 }
 
