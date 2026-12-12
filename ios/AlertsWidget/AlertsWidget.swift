@@ -95,11 +95,7 @@ struct Card: View {
 #if DEBUG
 private extension AskAttributes.ContentState {
     static func preview(_ level: String) -> Self {
-        let ask = AskAttributes.Ask(id: "preview", level: level,
-                                    what: "Demo: relay is down on prod and every client is getting connection errors",
-                                    action: "Say go to restart it", cost: "Users see errors until it's back",
-                                    actions: ["go": "👍", "decline": "👎"])
-        return Self(level: level, count: 5, asks: [ask])
+        Self(level: level, count: 5)
     }
 }
 
@@ -108,7 +104,7 @@ private extension AskAttributes.ContentState {
 } contentStates: {
     AskAttributes.ContentState.preview("hurting")
     AskAttributes.ContentState.preview("waiting")
-    AskAttributes.ContentState(level: "none", count: 0, asks: [])
+    AskAttributes.ContentState(level: "none", count: 0)
 }
 
 #Preview("Island expanded", as: .dynamicIsland(.expanded), using: AskAttributes(owner: "demo")) {
@@ -116,6 +112,6 @@ private extension AskAttributes.ContentState {
 } contentStates: {
     AskAttributes.ContentState.preview("hurting")
     AskAttributes.ContentState.preview("waiting")
-    AskAttributes.ContentState(level: "none", count: 0, asks: [])
+    AskAttributes.ContentState(level: "none", count: 0)
 }
 #endif
