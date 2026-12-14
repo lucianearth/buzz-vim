@@ -8,13 +8,18 @@ import SwiftUI
 struct AskAttributes: ActivityAttributes {
     var owner: String
 
-    /// Only the level and the count: the card shows nothing else. Other
-    /// keys are ignored, so the `asks` that older senders send (build 60
-    /// and earlier decode it) does no harm.
+    /// The level, the count and the newest open ask's line. The decoder is
+    /// the synthesized one: other keys are ignored (so the `asks` older
+    /// senders send does no harm, and build 61 and earlier ignore `latest`),
+    /// and a missing `latest` decodes as nil (so a `{level, count}` sender
+    /// still works).
     struct ContentState: Codable, Hashable {
         /// The highest open level: "hurting", "waiting", "fyi"; "none" on the end push.
         var level: String
         var count: Int
+        /// The newest open ask's what, one line of at most 120 characters
+        /// (ask-push cleans it); nil when the sender doesn't send it.
+        var latest: String?
     }
 }
 
