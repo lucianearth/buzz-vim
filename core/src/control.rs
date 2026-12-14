@@ -7,7 +7,8 @@
 //! fence. A note that declares `control-action name emoji` tags is a request:
 //! a kind-7 reaction with that emoji is a vote (only from `control-approver`
 //! pubkeys when it names any), and the newest thread reply carrying
-//! `control-status`, signed by the author or an approver, sets its status.
+//! `control-status`, signed by the author or an approver, sets its status (an
+//! ask follows its own close rule: [`Board::status`]).
 //!
 //! The relay can't filter on the multi-letter tags, so the client reads
 //! `kinds:[9]` + `#h` + `since` and sorts it out here. One note per topic,
@@ -39,10 +40,16 @@ pub const ASK_TOPIC: &str = "ask";
 /// The tag on the watcher's (aei ask-watch) ping replies in an ask's
 /// thread; an approver's reaction on a ping counts as one on the ask.
 pub const TAG_ASK_PING: &str = "ask-ping";
-/// The tag on the watcher's mark in an ask's thread once lucian answered
-/// an agent's ask in its linked thread: still open until its asker closes
-/// it, but no longer his (aei ask-watch `RELAYED_TAG`).
+/// The tag on the watcher's marks in an ask's thread (aei ask-watch
+/// `RELAYED_TAG`). Only its stale sweep's mark, `[TAG_ASK_RELAYED,
+/// ASK_STALE]`, closes an ask ([`Board::ask_status`]); the others record
+/// that the asker was told an answer and change nothing here.
 pub const TAG_ASK_RELAYED: &str = "ask-relayed";
+/// The stale sweep's outcome: the one [`TAG_ASK_RELAYED`] value that closes.
+pub const ASK_STALE: &str = "stale";
+/// The outcome of an approver's reaction whose emoji is none of the ask's
+/// actions: any reaction of his closes it (lucian, 2026-12-14).
+pub const ASK_ANSWERED: &str = "answered";
 /// The longest an ask's text fields may be, in chars.
 pub const ASK_FIELD_MAX: usize = 2000;
 /// The text fields every ask's details carry.
@@ -305,8 +312,8 @@ struct Reply {
     status: Option<(String, Option<String>)>,
     /// An ask ping ([`TAG_ASK_PING`]).
     ping: bool,
-    /// The watcher's [`TAG_ASK_RELAYED`] mark (with a value).
-    relayed: bool,
+    /// The watcher's stale-sweep mark (`[TAG_ASK_RELAYED, ASK_STALE]`).
+    stale: bool,
 }
 
 /// A request's status now.
@@ -379,8 +386,9 @@ impl Board {
                             .next()
                             .and_then(|s| Some((s.get(1)?.clone(), s.get(2).cloned()))),
                         ping: is_ask_ping(ev),
-                        relayed: crate::checklist::WATCHERS.contains(&ev.pubkey.to_hex().as_str())
-                            && tag_rows(ev, TAG_ASK_RELAYED).any(|s| s.len() > 1),
+                        stale: crate::checklist::WATCHERS.contains(&ev.pubkey.to_hex().as_str())
+                            && tag_rows(ev, TAG_ASK_RELAYED)
+                                .any(|s| s.get(1).is_some_and(|v| v == ASK_STALE)),
                     });
                     return true;
                 }
@@ -453,7 +461,7 @@ impl Board {
     }
 
     /// [`Board::latest`] as the pages show it: an ask only while it is
-    /// lucian's, open and not relayed ([`Board::open_requests`]).
+    /// open ([`Board::open_requests`]).
     fn shown(&self) -> Vec<&Note> {
         self.latest()
             .into_iter()
@@ -559,16 +567,6 @@ impl Board {
         self.replies.get(&note.id).map_or(0, Vec::len)
     }
 
-    /// Whether the watcher marked this ask [`TAG_ASK_RELAYED`] in its thread
-    /// here (aei ask-push `needs_lucian`: such an ask is no longer lucian's).
-    pub fn relayed(&self, note: &Note) -> bool {
-        self.replies
-            .get(&note.id)
-            .into_iter()
-            .flatten()
-            .any(|r| r.relayed)
-    }
-
     /// The note that replaced a request, if any, from the same author and
     /// for the same topic and source: a newer note for its day (aei
     /// republishes the day's note on each event), or a newer request on
@@ -639,11 +637,13 @@ impl Board {
     }
 
     /// An ask's status (ask/1; aei `ask_status`): closed at the first of an
-    /// approver's reaction with a declared action's emoji on the ask or on
-    /// an ask ping in its thread (outcome: the action), an approver's plain
-    /// reply in its thread (`answered`), a `control-status closed
-    /// <outcome>` reply by the author or an approver. Otherwise open. Posts
-    /// anywhere else, and closes dated before the note, never close it.
+    /// approver's reaction, any emoji, on the ask or on an ask ping in its
+    /// thread (outcome: the action whose emoji it is, else
+    /// [`ASK_ANSWERED`]), a `control-status
+    /// closed <outcome>` reply by the author, or the watcher's stale-sweep
+    /// mark (outcome `stale`). Otherwise open: no other reply closes it, an
+    /// approver's included (lucian 6bdfd0b6, 2026-12-14). Posts anywhere
+    /// else, and closes dated before the note, never close it.
     fn ask_status(&self, note: &Note) -> Status {
         let approver = |by: &str| note.approvers.iter().any(|a| a == by);
         let thread = self.replies.get(&note.id).into_iter().flatten();
@@ -655,21 +655,20 @@ impl Board {
                 continue;
             }
             let emoji = ask_emoji(&r.emoji);
-            if let Some(a) = note.actions.iter().find(|a| ask_emoji(&a.emoji) == emoji) {
-                closes.push((r.at, id, a.name.clone()));
-            }
+            let action = note.actions.iter().find(|a| ask_emoji(&a.emoji) == emoji);
+            let outcome = action.map_or(ASK_ANSWERED, |a| a.name.as_str());
+            closes.push((r.at, id, outcome.into()));
         }
         for r in self.replies.get(&note.id).into_iter().flatten() {
             if r.at < note.created_at {
                 continue;
             }
             let outcome = match &r.status {
-                Some((s, o)) if s == "closed" && (r.by == note.author || approver(&r.by)) => {
+                Some((s, o)) if s == "closed" && r.by == note.author => {
                     o.clone().unwrap_or_else(|| "closed".into())
                 }
-                Some(_) => continue,
-                None if approver(&r.by) => "answered".into(),
-                None => continue,
+                _ if r.stale => ASK_STALE.into(),
+                _ => continue,
             };
             closes.push((r.at, &r.id, outcome));
         }
@@ -1410,8 +1409,7 @@ impl Board {
     /// (`superseded_by`) by a newer note for their day or a newer request
     /// from the same author, topic and source. An ask is open until its own
     /// close rule closes it ([`Board::ask_status`]); a malformed one is no
-    /// request ([`Note::is_request`]). An ask the watcher marked relayed
-    /// ([`Board::relayed`]) is no longer lucian's: it drops too.
+    /// request ([`Note::is_request`]).
     pub fn open_requests(&self) -> Vec<&Note> {
         let mut v: Vec<&Note> = self
             .notes
@@ -1422,9 +1420,9 @@ impl Board {
         v
     }
 
-    /// Open ([`Board::status`]) and not relayed.
+    /// Open ([`Board::status`]).
     fn is_open(&self, n: &Note) -> bool {
-        self.status(n).status.as_deref() == Some("open") && !self.relayed(n)
+        self.status(n).status.as_deref() == Some("open")
     }
 
     /// The newest hooks/1 note (newest day, then newest written).
@@ -2005,6 +2003,42 @@ mod tests {
     }
 
     #[test]
+    fn any_approver_reaction_closes_an_ask_answered_unless_it_is_an_action() {
+        // lucian 2026-12-14: "my actual reaction on the thing" closes an
+        // ask, any emoji: one that is none of its actions closes it
+        // `answered` (his way to dismiss it), a declared one names the action.
+        let (bot, lucian, human) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let op = lucian.public_key().to_hex();
+        let status = |reacts: &[(&Keys, &str, u64)]| {
+            let mut b = Board::new(CH);
+            let ask = ask_ev(&bot, &op, &ask_details(), true, 10);
+            b.apply(&ask);
+            for (k, emoji, at) in reacts {
+                b.apply(&ev(
+                    k,
+                    7,
+                    emoji,
+                    &[&["h", CH], &["e", &ask.id.to_hex()]],
+                    *at,
+                ));
+            }
+            let s = b.status(b.note(&ask.id.to_hex()).unwrap());
+            (s.status, s.outcome)
+        };
+        let closed = |o: &str| (Some("closed".to_string()), Some(o.to_string()));
+        assert_eq!(status(&[(&lucian, "🎉", 20)]), closed(ASK_ANSWERED));
+        assert_eq!(status(&[(&lucian, "", 20)]), closed(ASK_ANSWERED));
+        assert_eq!(status(&[(&lucian, "👍", 20)]), closed("go"));
+        // The earliest of his reactions wins, declared or not.
+        assert_eq!(
+            status(&[(&lucian, "👍", 21), (&lucian, "🎉", 20)]),
+            closed(ASK_ANSWERED)
+        );
+        // Anyone else's emoji closes nothing.
+        assert_eq!(status(&[(&human, "🎉", 20)]).0.as_deref(), Some("open"));
+    }
+
+    #[test]
     fn an_approvers_reaction_on_an_ask_ping_closes_the_ask() {
         let (bot, watcher, lucian, human) = (
             Keys::generate(),
@@ -2039,11 +2073,10 @@ mod tests {
             ev(k, 7, emoji, &[&["h", CH], &["e", &on.id.to_hex()]], at)
         };
         // A non-approver's 👍 on the ping, his on a plain reply or a forged
-        // ping, his 🎉 off the actions: still open.
+        // ping: still open.
         b.apply(&react(&human, &ping, "👍", 30));
         b.apply(&react(&lucian, &plain, "👍", 31));
         b.apply(&react(&lucian, &forged, "👍", 31));
-        b.apply(&react(&lucian, &ping, "🎉", 32));
         assert_eq!(open(&b).len(), 2);
         // His 👍 on the other ask's ping closes that one only.
         b.apply(&react(&lucian, &other_ping, "👍", 33));
