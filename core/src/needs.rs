@@ -789,10 +789,9 @@ mod tests {
         // He posts elsewhere (the source channel, #control itself): it stays.
         w.post(&op, CH, "on it", None, None, NOW - 500);
         w.post(&op, CTL, "unrelated", None, None, NOW - 500);
-        // Someone else's 👍, his reaction off the declared actions, the
-        // watcher's ping and the asker's plain reply in the thread: it stays.
+        // Someone else's 👍, the watcher's ping and the asker's plain reply
+        // in the thread: it stays.
         w.react(&human, &id, "👍", NOW - 450);
-        w.react(&op, &id, "🎉", NOW - 440);
         let watcher = w.watcher.clone();
         w.ctl_reply(&watcher, &id, "Ask: merge the ask lane?", &[], NOW - 430);
         w.ctl_reply(&bot, &id, "still waiting", &[], NOW - 420);

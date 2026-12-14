@@ -47,6 +47,9 @@ pub const TAG_ASK_PING: &str = "ask-ping";
 pub const TAG_ASK_RELAYED: &str = "ask-relayed";
 /// The stale sweep's outcome: the one [`TAG_ASK_RELAYED`] value that closes.
 pub const ASK_STALE: &str = "stale";
+/// The outcome of an approver's reaction whose emoji is none of the ask's
+/// actions: any reaction of his closes it (lucian, 2026-12-14).
+pub const ASK_ANSWERED: &str = "answered";
 /// The longest an ask's text fields may be, in chars.
 pub const ASK_FIELD_MAX: usize = 2000;
 /// The text fields every ask's details carry.
@@ -634,8 +637,9 @@ impl Board {
     }
 
     /// An ask's status (ask/1; aei `ask_status`): closed at the first of an
-    /// approver's reaction with a declared action's emoji on the ask or on
-    /// an ask ping in its thread (outcome: the action), a `control-status
+    /// approver's reaction, any emoji, on the ask or on an ask ping in its
+    /// thread (outcome: the action whose emoji it is, else
+    /// [`ASK_ANSWERED`]), a `control-status
     /// closed <outcome>` reply by the author, or the watcher's stale-sweep
     /// mark (outcome `stale`). Otherwise open: no other reply closes it, an
     /// approver's included (lucian 6bdfd0b6, 2026-12-14). Posts anywhere
@@ -651,9 +655,9 @@ impl Board {
                 continue;
             }
             let emoji = ask_emoji(&r.emoji);
-            if let Some(a) = note.actions.iter().find(|a| ask_emoji(&a.emoji) == emoji) {
-                closes.push((r.at, id, a.name.clone()));
-            }
+            let action = note.actions.iter().find(|a| ask_emoji(&a.emoji) == emoji);
+            let outcome = action.map_or(ASK_ANSWERED, |a| a.name.as_str());
+            closes.push((r.at, id, outcome.into()));
         }
         for r in self.replies.get(&note.id).into_iter().flatten() {
             if r.at < note.created_at {
@@ -1999,6 +2003,42 @@ mod tests {
     }
 
     #[test]
+    fn any_approver_reaction_closes_an_ask_answered_unless_it_is_an_action() {
+        // lucian 2026-12-14: "my actual reaction on the thing" closes an
+        // ask, any emoji: one that is none of its actions closes it
+        // `answered` (his way to dismiss it), a declared one names the action.
+        let (bot, lucian, human) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let op = lucian.public_key().to_hex();
+        let status = |reacts: &[(&Keys, &str, u64)]| {
+            let mut b = Board::new(CH);
+            let ask = ask_ev(&bot, &op, &ask_details(), true, 10);
+            b.apply(&ask);
+            for (k, emoji, at) in reacts {
+                b.apply(&ev(
+                    k,
+                    7,
+                    emoji,
+                    &[&["h", CH], &["e", &ask.id.to_hex()]],
+                    *at,
+                ));
+            }
+            let s = b.status(b.note(&ask.id.to_hex()).unwrap());
+            (s.status, s.outcome)
+        };
+        let closed = |o: &str| (Some("closed".to_string()), Some(o.to_string()));
+        assert_eq!(status(&[(&lucian, "🎉", 20)]), closed(ASK_ANSWERED));
+        assert_eq!(status(&[(&lucian, "", 20)]), closed(ASK_ANSWERED));
+        assert_eq!(status(&[(&lucian, "👍", 20)]), closed("go"));
+        // The earliest of his reactions wins, declared or not.
+        assert_eq!(
+            status(&[(&lucian, "👍", 21), (&lucian, "🎉", 20)]),
+            closed(ASK_ANSWERED)
+        );
+        // Anyone else's emoji closes nothing.
+        assert_eq!(status(&[(&human, "🎉", 20)]).0.as_deref(), Some("open"));
+    }
+
+    #[test]
     fn an_approvers_reaction_on_an_ask_ping_closes_the_ask() {
         let (bot, watcher, lucian, human) = (
             Keys::generate(),
@@ -2033,11 +2073,10 @@ mod tests {
             ev(k, 7, emoji, &[&["h", CH], &["e", &on.id.to_hex()]], at)
         };
         // A non-approver's 👍 on the ping, his on a plain reply or a forged
-        // ping, his 🎉 off the actions: still open.
+        // ping: still open.
         b.apply(&react(&human, &ping, "👍", 30));
         b.apply(&react(&lucian, &plain, "👍", 31));
         b.apply(&react(&lucian, &forged, "👍", 31));
-        b.apply(&react(&lucian, &ping, "🎉", 32));
         assert_eq!(open(&b).len(), 2);
         // His 👍 on the other ask's ping closes that one only.
         b.apply(&react(&lucian, &other_ping, "👍", 33));
