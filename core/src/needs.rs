@@ -227,17 +227,16 @@ fn ask_rows(control: &Board, op: &str) -> Vec<Row> {
     asks.into_iter()
         .map(|(level, n)| {
             // A well-formed ask has a string `what` and `channel`.
-            let d = n.details.as_ref().ok();
-            let field = |k: &str| d.and_then(|d| d[k].as_str()).unwrap_or_default();
+            let what = n.details.as_ref().ok().and_then(|d| d["what"].as_str());
             let (message, thread) = match n.source_link().map(crate::links::target) {
                 Some(crate::links::Target::Message { id, thread, .. }) => (id, thread),
                 _ => (None, None),
             };
             Row {
                 reason: Reason::Ask(level),
-                channel: field("channel").to_string(),
+                channel: n.ask_channel().unwrap_or_default().to_string(),
                 who: n.author.clone(),
-                text: one_line(field("what")),
+                text: one_line(what.unwrap_or_default()),
                 at: n.created_at,
                 message,
                 thread,

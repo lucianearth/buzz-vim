@@ -118,8 +118,8 @@ name, id, link, open thread and latest 30 messages' ids); tap it again to take t
 the new thread in #quick, where the answer comes.
 
 The control chip, last in the tab row after routing, is the terminal's Control view (`C`) in the same
-ops-cockpit style, from the same core: the open requests on top in an amber card with a button per declared
-action (a tap reacts with that action's emoji, which is the vote; a dim button says why you can't vote it),
+ops-cockpit style, from the same core: the open requests on top in an amber card, each headed by its topic
+(an ask by its channel's name) with a button per declared action (a tap reacts with that action's emoji, which is the vote; a dim button says why you can't vote it),
 a tile per topic (status color and glyph, the worst note's line, a 14-day sparkline of the topic's key
 metric), the newest hooks note's gauges (value, baseline, delta in its tone, 14 days) and its seats. A tile
 opens the topic's days, a day its note (the hooks note has its status by day, gauges, trend charts and

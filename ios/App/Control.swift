@@ -215,7 +215,8 @@ private struct RequestBlock: View {
         let r = request
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("\(r.topic) · \(r.day) · \(r.source)")
+                // An ask by its channel ("#alerts"), not its topic "ask".
+                Text("\(r.channel ?? r.topic) · \(r.day) · \(r.source)")
                     .font(.small)
                     .foregroundStyle(theme.muted)
                     .lineLimit(1)
