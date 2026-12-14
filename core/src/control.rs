@@ -7,7 +7,8 @@
 //! fence. A note that declares `control-action name emoji` tags is a request:
 //! a kind-7 reaction with that emoji is a vote (only from `control-approver`
 //! pubkeys when it names any), and the newest thread reply carrying
-//! `control-status`, signed by the author or an approver, sets its status.
+//! `control-status`, signed by the author or an approver, sets its status (an
+//! ask follows its own close rule: [`Board::status`]).
 //!
 //! The relay can't filter on the multi-letter tags, so the client reads
 //! `kinds:[9]` + `#h` + `since` and sorts it out here. One note per topic,
@@ -39,10 +40,13 @@ pub const ASK_TOPIC: &str = "ask";
 /// The tag on the watcher's (aei ask-watch) ping replies in an ask's
 /// thread; an approver's reaction on a ping counts as one on the ask.
 pub const TAG_ASK_PING: &str = "ask-ping";
-/// The tag on the watcher's mark in an ask's thread once lucian answered
-/// an agent's ask in its linked thread: still open until its asker closes
-/// it, but no longer his (aei ask-watch `RELAYED_TAG`).
+/// The tag on the watcher's marks in an ask's thread (aei ask-watch
+/// `RELAYED_TAG`). Only its stale sweep's mark, `[TAG_ASK_RELAYED,
+/// ASK_STALE]`, closes an ask ([`Board::ask_status`]); the others record
+/// that the asker was told an answer and change nothing here.
 pub const TAG_ASK_RELAYED: &str = "ask-relayed";
+/// The stale sweep's outcome: the one [`TAG_ASK_RELAYED`] value that closes.
+pub const ASK_STALE: &str = "stale";
 /// The longest an ask's text fields may be, in chars.
 pub const ASK_FIELD_MAX: usize = 2000;
 /// The text fields every ask's details carry.
@@ -305,8 +309,8 @@ struct Reply {
     status: Option<(String, Option<String>)>,
     /// An ask ping ([`TAG_ASK_PING`]).
     ping: bool,
-    /// The watcher's [`TAG_ASK_RELAYED`] mark (with a value).
-    relayed: bool,
+    /// The watcher's stale-sweep mark (`[TAG_ASK_RELAYED, ASK_STALE]`).
+    stale: bool,
 }
 
 /// A request's status now.
@@ -379,8 +383,9 @@ impl Board {
                             .next()
                             .and_then(|s| Some((s.get(1)?.clone(), s.get(2).cloned()))),
                         ping: is_ask_ping(ev),
-                        relayed: crate::checklist::WATCHERS.contains(&ev.pubkey.to_hex().as_str())
-                            && tag_rows(ev, TAG_ASK_RELAYED).any(|s| s.len() > 1),
+                        stale: crate::checklist::WATCHERS.contains(&ev.pubkey.to_hex().as_str())
+                            && tag_rows(ev, TAG_ASK_RELAYED)
+                                .any(|s| s.get(1).is_some_and(|v| v == ASK_STALE)),
                     });
                     return true;
                 }
@@ -453,7 +458,7 @@ impl Board {
     }
 
     /// [`Board::latest`] as the pages show it: an ask only while it is
-    /// lucian's, open and not relayed ([`Board::open_requests`]).
+    /// open ([`Board::open_requests`]).
     fn shown(&self) -> Vec<&Note> {
         self.latest()
             .into_iter()
@@ -559,16 +564,6 @@ impl Board {
         self.replies.get(&note.id).map_or(0, Vec::len)
     }
 
-    /// Whether the watcher marked this ask [`TAG_ASK_RELAYED`] in its thread
-    /// here (aei ask-push `needs_lucian`: such an ask is no longer lucian's).
-    pub fn relayed(&self, note: &Note) -> bool {
-        self.replies
-            .get(&note.id)
-            .into_iter()
-            .flatten()
-            .any(|r| r.relayed)
-    }
-
     /// The note that replaced a request, if any, from the same author and
     /// for the same topic and source: a newer note for its day (aei
     /// republishes the day's note on each event), or a newer request on
@@ -640,10 +635,11 @@ impl Board {
 
     /// An ask's status (ask/1; aei `ask_status`): closed at the first of an
     /// approver's reaction with a declared action's emoji on the ask or on
-    /// an ask ping in its thread (outcome: the action), an approver's plain
-    /// reply in its thread (`answered`), a `control-status closed
-    /// <outcome>` reply by the author or an approver. Otherwise open. Posts
-    /// anywhere else, and closes dated before the note, never close it.
+    /// an ask ping in its thread (outcome: the action), a `control-status
+    /// closed <outcome>` reply by the author, or the watcher's stale-sweep
+    /// mark (outcome `stale`). Otherwise open: no other reply closes it, an
+    /// approver's included (lucian 6bdfd0b6, 2026-12-14). Posts anywhere
+    /// else, and closes dated before the note, never close it.
     fn ask_status(&self, note: &Note) -> Status {
         let approver = |by: &str| note.approvers.iter().any(|a| a == by);
         let thread = self.replies.get(&note.id).into_iter().flatten();
@@ -664,12 +660,11 @@ impl Board {
                 continue;
             }
             let outcome = match &r.status {
-                Some((s, o)) if s == "closed" && (r.by == note.author || approver(&r.by)) => {
+                Some((s, o)) if s == "closed" && r.by == note.author => {
                     o.clone().unwrap_or_else(|| "closed".into())
                 }
-                Some(_) => continue,
-                None if approver(&r.by) => "answered".into(),
-                None => continue,
+                _ if r.stale => ASK_STALE.into(),
+                _ => continue,
             };
             closes.push((r.at, &r.id, outcome));
         }
@@ -1410,8 +1405,7 @@ impl Board {
     /// (`superseded_by`) by a newer note for their day or a newer request
     /// from the same author, topic and source. An ask is open until its own
     /// close rule closes it ([`Board::ask_status`]); a malformed one is no
-    /// request ([`Note::is_request`]). An ask the watcher marked relayed
-    /// ([`Board::relayed`]) is no longer lucian's: it drops too.
+    /// request ([`Note::is_request`]).
     pub fn open_requests(&self) -> Vec<&Note> {
         let mut v: Vec<&Note> = self
             .notes
@@ -1422,9 +1416,9 @@ impl Board {
         v
     }
 
-    /// Open ([`Board::status`]) and not relayed.
+    /// Open ([`Board::status`]).
     fn is_open(&self, n: &Note) -> bool {
-        self.status(n).status.as_deref() == Some("open") && !self.relayed(n)
+        self.status(n).status.as_deref() == Some("open")
     }
 
     /// The newest hooks/1 note (newest day, then newest written).
@@ -2077,6 +2071,80 @@ mod tests {
         assert_eq!(got, want);
         assert!(
             follows_reactions(&ping) && !follows_reactions(&plain) && !follows_reactions(&forged)
+        );
+    }
+
+    /// lucian 6bdfd0b6 (2026-12-14): "either my actual reaction on the
+    /// thing, or the agent closing it, and nothing else." No reply closes an
+    /// ask, the approver's included, and no relayed mark but the watcher's
+    /// stale sweep's: an ask with only an older `answered` mark is open and
+    /// shown, never hidden as answered.
+    #[test]
+    fn no_reply_closes_an_ask_only_his_reaction_its_authors_close_or_the_sweep() {
+        let (bot, watcher, lucian) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let op = lucian.public_key().to_hex();
+        let mut b = Board::new(CH);
+        let asks: Vec<Event> = (0..4)
+            .map(|i| ask_ev(&bot, &op, &ask_details(), true, 10 + i))
+            .collect();
+        let reply = |k: &Keys, root: &Event, tag: &[&str], at: u64| {
+            let root = root.id.to_hex();
+            let e = ["e", root.as_str(), "", "root"];
+            let mut tags: Vec<&[&str]> = vec![&["h", CH], &e];
+            if !tag.is_empty() {
+                tags.push(tag);
+            }
+            ev(k, 9, "x", &tags, at)
+        };
+        let open =
+            |b: &Board| -> Vec<String> { b.open_requests().iter().map(|n| n.id.clone()).collect() };
+        for e in &asks {
+            b.apply(e);
+        }
+        // His plain reply, his `closed` reply, the watcher's answered mark,
+        // a stale mark not the watcher's: all four stay open and shown.
+        b.apply(&reply(&lucian, &asks[0], &[], 20));
+        b.apply(&reply(&lucian, &asks[0], &[TAG_STATUS, "closed", "go"], 21));
+        b.apply(&as_watcher(reply(
+            &watcher,
+            &asks[0],
+            &[TAG_ASK_RELAYED, "answered"],
+            22,
+        )));
+        b.apply(&reply(&bot, &asks[0], &[TAG_ASK_RELAYED, ASK_STALE], 23));
+        assert_eq!(open(&b).len(), 4);
+        assert_eq!(b.topics()[0].open, 4);
+        let s = b.status(b.note(&asks[0].id.to_hex()).unwrap());
+        assert_eq!(s.status.as_deref(), Some("open"));
+        // His reaction, the author's close, the watcher's stale mark: closed.
+        b.apply(&ev(
+            &lucian,
+            7,
+            "👍",
+            &[&["h", CH], &["e", &asks[1].id.to_hex()]],
+            30,
+        ));
+        b.apply(&reply(
+            &bot,
+            &asks[2],
+            &[TAG_STATUS, "closed", "withdrawn"],
+            31,
+        ));
+        b.apply(&as_watcher(reply(
+            &watcher,
+            &asks[3],
+            &[TAG_ASK_RELAYED, ASK_STALE],
+            32,
+        )));
+        assert_eq!(open(&b), vec![asks[0].id.to_hex()]);
+        let outcome = |b: &Board, e: &Event| b.status(b.note(&e.id.to_hex()).unwrap()).outcome;
+        assert_eq!(
+            [1, 2, 3].map(|i| outcome(&b, &asks[i])),
+            [
+                Some("go".into()),
+                Some("withdrawn".into()),
+                Some("stale".into())
+            ]
         );
     }
 

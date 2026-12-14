@@ -10,9 +10,9 @@
 //!
 //! Asks: each open ask (ask/1, a request note in #control) naming him as
 //! approver is a row by its level, ahead of the rest, until its own close
-//! rule closes it (`control::Board::status`) or the watcher marks it
-//! ask-relayed (`control::Board::open_requests`); his posts elsewhere
-//! never clear one. The row sits in the ask's source channel
+//! rule closes it (`control::Board::status`: his reaction, its author's
+//! close, or the watcher's stale sweep); no reply clears one, his own in its
+//! thread or anywhere else included. The row sits in the ask's source channel
 //! (`details.channel`) and opens its source thread (`details.link`).
 
 use std::collections::HashMap;
@@ -810,11 +810,28 @@ mod tests {
             (s.status.as_deref(), s.outcome.as_deref()),
             (Some("closed"), Some("go"))
         );
-        // His plain reply answers one; the author's `closed` reply withdraws one.
+        // No reply closes one, his own included (lucian 6bdfd0b6): his
+        // plain reply, his `closed` reply. His reaction or the author's
+        // `closed` reply does.
         w.ctl_reply(&op, &second, "fine, noted", &[], NOW - 200);
+        w.ctl_reply(
+            &op,
+            &second,
+            "x",
+            &["control-status", "closed", "noted"],
+            NOW - 199,
+        );
+        assert_eq!(keys(&w.rows()), ["fyi"]);
+        w.ctl_reply(
+            &bot,
+            &second,
+            "x",
+            &["control-status", "closed", "noted"],
+            NOW - 198,
+        );
         assert!(w.rows().is_empty());
         let s = w.control.status(w.control.note(&second).unwrap());
-        assert_eq!(s.outcome.as_deref(), Some("answered"));
+        assert_eq!(s.outcome.as_deref(), Some("noted"));
         let third = w.ask(&bot, "hurting", "Prod is down", NOW - 100);
         assert_eq!(keys(&w.rows()), ["hurting"]);
         // A `closed` reply from someone else doesn't count.
@@ -838,13 +855,19 @@ mod tests {
         assert_eq!(s.outcome.as_deref(), Some("withdrawn"));
     }
 
-    /// The first close wins: an earlier 👎 before a later reply.
+    /// The first close wins: an earlier 👎 before a later close.
     #[test]
     fn an_ask_closes_at_its_first_close() {
         let mut w = World::new();
         let (op, bot) = (w.op.clone(), w.bot.clone());
         let id = w.ask(&bot, "waiting", "Ship it?", NOW - 600);
-        w.ctl_reply(&op, &id, "no", &[], NOW - 100);
+        w.ctl_reply(
+            &bot,
+            &id,
+            "x",
+            &["control-status", "closed", "done"],
+            NOW - 100,
+        );
         w.react(&op, &id, "👎", NOW - 200);
         let s = w.control.status(w.control.note(&id).unwrap());
         assert_eq!(s.outcome.as_deref(), Some("decline"));
@@ -941,14 +964,16 @@ mod tests {
         assert_eq!(s.outcome.as_deref(), Some("decline"));
     }
 
-    /// The watcher's ask-relayed mark in #control (he answered an agent's
-    /// ask in its linked thread) takes the ask off: aei ask-push's
-    /// `needs_lucian`. The same tag from anyone else, with no value, or
-    /// outside #control counts for nothing.
+    /// Of the watcher's ask-relayed marks in #control only the stale
+    /// sweep's closes an ask (aei ask-watch). Its older `answered` mark (his
+    /// talk in the ask's linked thread, until 2026-12-14) leaves the ask a
+    /// row: it was half-closed, off the card but open. A stale mark from
+    /// anyone else, with no value, or outside #control counts for nothing.
     #[test]
-    fn an_ask_the_watcher_marked_ask_relayed_is_no_row() {
+    fn only_the_watchers_stale_mark_closes_an_ask() {
         let mut w = World::new();
         let (bot, watcher) = (w.bot.clone(), w.watcher.clone());
+        let stale = w.ask(&bot, "hurting", "stale", NOW - 610);
         let relayed = w.ask(&bot, "hurting", "relayed", NOW - 600);
         let forged = w.ask(&bot, "hurting", "forged mark", NOW - 590);
         let bare = w.ask(&bot, "hurting", "bare tag", NOW - 580);
@@ -978,10 +1003,11 @@ mod tests {
             )
         };
         let marks = [
+            mark(&stale, CTL, &["ask-relayed", "stale"], true, &watcher),
             mark(&relayed, CTL, &["ask-relayed", "answered"], true, &watcher),
-            mark(&forged, CTL, &["ask-relayed", "answered"], false, &bot),
+            mark(&forged, CTL, &["ask-relayed", "stale"], false, &bot),
             mark(&bare, CTL, &["ask-relayed"], true, &watcher),
-            mark(&elsewhere, CH, &["ask-relayed", "answered"], true, &watcher),
+            mark(&elsewhere, CH, &["ask-relayed", "stale"], true, &watcher),
         ];
         for m in &marks {
             w.control.apply(m);
@@ -989,7 +1015,7 @@ mod tests {
         let got: Vec<String> = w.rows().iter().map(|r| r.key.clone()).collect();
         assert_eq!(
             got,
-            [&elsewhere, &bare, &forged].map(|id| format!("ask:{id}"))
+            [&elsewhere, &bare, &forged, &relayed].map(|id| format!("ask:{id}"))
         );
         // The Control page hides it too: off the open requests and the
         // ask topic's days.
@@ -999,14 +1025,19 @@ mod tests {
             .iter()
             .map(|n| n.id.as_str())
             .collect();
-        assert_eq!(open, [&elsewhere, &bare, &forged]);
+        assert_eq!(open, [&elsewhere, &bare, &forged, &relayed]);
         let days: Vec<&str> = w
             .control
             .days("ask")
             .iter()
             .map(|n| n.id.as_str())
             .collect();
-        assert_eq!(days, [&elsewhere, &bare, &forged]);
+        assert_eq!(days, [&elsewhere, &bare, &forged, &relayed]);
+        let s = w.control.status(w.control.note(&stale).unwrap());
+        assert_eq!(
+            (s.status.as_deref(), s.outcome.as_deref()),
+            (Some("closed"), Some("stale"))
+        );
     }
 
     /// A closed ask leaves the ask topic's days, its tile and its topic
