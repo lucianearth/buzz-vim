@@ -93,7 +93,7 @@ struct Card: View {
             }
             if !stale, let latest = state.latest, !latest.isEmpty {
                 Text(latest)
-                    .font(.subheadline).lineLimit(2).truncationMode(.tail)
+                    .font(.subheadline).lineLimit(2)
             }
         }
         .foregroundStyle(.white)
