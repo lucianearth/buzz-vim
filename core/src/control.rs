@@ -101,6 +101,14 @@ impl Note {
         }
     }
 
+    /// The channel a well-formed ask is about (its details' `channel`); None
+    /// for anything else. The needs rows and the control tab's request strip
+    /// both name the ask by it.
+    pub fn ask_channel(&self) -> Option<&str> {
+        self.ask_level()?;
+        self.details.as_ref().ok()?["channel"].as_str()
+    }
+
     /// A note that declares actions, unless it is a malformed ask: that is
     /// no request and no ask, an ordinary control note.
     pub fn is_request(&self) -> bool {
@@ -2070,6 +2078,38 @@ mod tests {
         assert!(
             follows_reactions(&ping) && !follows_reactions(&plain) && !follows_reactions(&forged)
         );
+    }
+
+    #[test]
+    fn only_a_well_formed_ask_names_its_channel() {
+        let (bot, lucian) = (Keys::generate(), Keys::generate());
+        let op = lucian.public_key().to_hex();
+        let mut b = Board::new(CH);
+        let ask = ask_ev(&bot, &op, &ask_details(), true, 10);
+        let mut bad = ask_details();
+        bad["level"] = "urgent".into();
+        let malformed = ask_ev(&bot, &op, &bad, true, 11);
+        // A request in another topic whose details happen to carry a channel.
+        let other = ev(
+            &bot,
+            9,
+            &format!("Go?\n\n{DETAILS_FENCE}\n{{\"channel\": \"c\"}}\n```"),
+            &[
+                &["h", CH],
+                &[TAG_TOPIC, "deploy"],
+                &[TAG_ACTION, "go", "👍"],
+                &[TAG_APPROVER, &op],
+            ],
+            12,
+        );
+        for e in [&ask, &malformed, &other] {
+            assert!(b.apply(e));
+        }
+        let channel = |e: &Event| b.note(&e.id.to_hex()).unwrap().ask_channel();
+        assert_eq!(channel(&ask), Some("c"));
+        assert_eq!(channel(&malformed), None);
+        assert_eq!(channel(&other), None);
+        assert!(b.note(&other.id.to_hex()).unwrap().is_request());
     }
 
     #[test]

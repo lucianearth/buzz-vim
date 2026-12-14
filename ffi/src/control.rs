@@ -111,6 +111,10 @@ pub struct ControlAction {
 pub struct ControlRequest {
     pub id: String,
     pub topic: String,
+    /// An ask's channel by name ("#alerts"), from its details' `channel`
+    /// (as the needs rows name it); None for any other request. The strip
+    /// shows it in place of the topic.
+    pub channel: Option<String>,
     pub day: String,
     pub source: String,
     /// The summary's first line.
@@ -358,12 +362,14 @@ pub(crate) fn request(
     n: &Note,
     me: &str,
     name: &dyn Fn(&str) -> String,
+    label: &dyn Fn(&str) -> String,
     now: u64,
 ) -> ControlRequest {
     let st = board.status(n);
     ControlRequest {
         id: n.id.clone(),
         topic: n.topic.clone(),
+        channel: n.ask_channel().map(label),
         day: n.day.clone().unwrap_or_else(|| "?".into()),
         source: n.source.clone().unwrap_or_else(|| "?".into()),
         line: control::one_liner(&n.summary),
@@ -421,6 +427,7 @@ pub(crate) fn overview(
     board: &Board,
     me: &str,
     name: &dyn Fn(&str) -> String,
+    label: &dyn Fn(&str) -> String,
     today: &str,
     now: u64,
 ) -> ControlOverview {
@@ -443,7 +450,7 @@ pub(crate) fn overview(
         requests: open
             .iter()
             .take(control::STRIP_MAX)
-            .map(|n| request(board, n, me, name, now))
+            .map(|n| request(board, n, me, name, label, now))
             .collect(),
         more_requests: open.len().saturating_sub(control::STRIP_MAX) as u32,
         tiles: board
@@ -677,6 +684,7 @@ pub(crate) fn note(
     n: &Note,
     me: &str,
     name: &dyn Fn(&str) -> String,
+    label: &dyn Fn(&str) -> String,
     now: u64,
 ) -> ControlNote {
     let hooks = n.schema.as_deref() == Some("hooks/1") && n.details.is_ok();
@@ -713,7 +721,9 @@ pub(crate) fn note(
             })
             .collect(),
         replies: board.reply_count(n) as u32,
-        request: n.is_request().then(|| request(board, n, me, name, now)),
+        request: n
+            .is_request()
+            .then(|| request(board, n, me, name, label, now)),
         strip: if hooks {
             control::hooks_status_strip(board, &source, n)
                 .into_iter()
@@ -898,7 +908,14 @@ impl Client {
     pub fn control_overview(&self) -> ControlOverview {
         let e = self.engine.lock().unwrap();
         let me = e.me();
-        overview(&e.control, &me, &|p| e.store.name_of(p), &today(), now())
+        overview(
+            &e.control,
+            &me,
+            &|p| e.store.name_of(p),
+            &|c| e.store.label(c),
+            &today(),
+            now(),
+        )
     }
 
     /// A topic's notes, newest day first, then by source.
@@ -911,7 +928,14 @@ impl Client {
         let e = self.engine.lock().unwrap();
         let me = e.me();
         let n = e.control.note(&id)?;
-        Some(note(&e.control, n, &me, &|p| e.store.name_of(p), now()))
+        Some(note(
+            &e.control,
+            n,
+            &me,
+            &|p| e.store.name_of(p),
+            &|c| e.store.label(c),
+            now(),
+        ))
     }
 
     /// A note's whole details JSON ([`ControlNote::details_shortened`]),
@@ -932,6 +956,11 @@ impl Client {
 mod tests {
     use super::*;
 
+    /// Channel ids by name in tests: "#" and the id.
+    fn chan(c: &str) -> String {
+        format!("#{c}")
+    }
+
     /// The note page carries only the cut block and a flag; the whole
     /// details come from `control_details_full`'s lookup, on the tap.
     #[test]
@@ -946,7 +975,7 @@ mod tests {
         b.apply(&e);
         b.loaded = true;
         let n = b.note(&e.id.to_hex()).unwrap();
-        let page = note(&b, n, "me", &|p: &str| p.to_string(), NOW);
+        let page = note(&b, n, "me", &|p: &str| p.to_string(), &chan, NOW);
         assert!(page.details_shortened);
         assert!(page.details_json.as_ref().unwrap().len() < 20_000);
         assert_eq!(
@@ -1131,7 +1160,7 @@ mod tests {
         let (approver, other) = (Keys::generate(), Keys::generate());
         let (b, req) = board(&approver, &other);
         let me = approver.public_key().to_hex();
-        let o = overview(&b, &me, &name, TODAY, NOW);
+        let o = overview(&b, &me, &name, &chan, TODAY, NOW);
         assert!(o.loaded);
 
         // The strip: the converge request, approve 1 (mine), hold 0.
@@ -1165,7 +1194,7 @@ mod tests {
         assert_eq!(o.more_requests, 0);
 
         // Someone who isn't an approver sees why the buttons won't vote.
-        let theirs = overview(&b, &other.public_key().to_hex(), &name, TODAY, NOW);
+        let theirs = overview(&b, &other.public_key().to_hex(), &name, &chan, TODAY, NOW);
         assert_eq!(
             theirs.requests[0].actions[1].blocked.as_deref(),
             Some("only the note's approvers can vote on it")
@@ -1306,7 +1335,7 @@ mod tests {
         assert!(days(&b, "upgrade").is_empty());
 
         // A hooks note: strip, gauges, charts over its days, tables.
-        let n = note(&b, b.note(&d[0].id).unwrap(), &me, &name, NOW);
+        let n = note(&b, b.note(&d[0].id).unwrap(), &me, &name, &chan, NOW);
         assert_eq!(n.request, None);
         assert_eq!(n.strip.len(), 2);
         assert_eq!(n.strip[1].health, ControlHealth::Ok);
@@ -1330,7 +1359,14 @@ mod tests {
         assert_eq!(n.details_json, None);
 
         // A request note: its buttons, the raw reactions, JSON details.
-        let r = note(&b, b.note(&req.id.to_hex()).unwrap(), &me, &name, NOW);
+        let r = note(
+            &b,
+            b.note(&req.id.to_hex()).unwrap(),
+            &me,
+            &name,
+            &chan,
+            NOW,
+        );
         assert_eq!(r.request.as_ref().map(|q| q.actions.len()), Some(2));
         assert_eq!(
             r.reactions,
@@ -1402,7 +1438,7 @@ mod tests {
             .into_iter()
             .find(|r| r.day == TODAY)
             .unwrap();
-        let n = note(&b, b.note(&row.id).unwrap(), "", &name, NOW);
+        let n = note(&b, b.note(&row.id).unwrap(), "", &name, &chan, NOW);
         assert_eq!(n.chart_days, vec!["2026-10-19", "2026-10-20", TODAY]);
         let titles: Vec<&str> = n.charts.iter().map(|c| c.title.as_str()).collect();
         assert_eq!(
@@ -1497,7 +1533,7 @@ mod tests {
             .sign(buzz_sdk::build_reaction(mine.id, "🚀").unwrap())
             .unwrap();
         e.on_voted(&v, "stage".into(), Ok(()));
-        let o = overview(&e.control, &me, &name, TODAY, NOW);
+        let o = overview(&e.control, &me, &name, &chan, TODAY, NOW);
         let r = o.requests.iter().find(|r| r.id == id).unwrap();
         assert_eq!((r.actions[0].votes, r.actions[0].mine), (1, true));
         assert!(e.vote(&id, 0).is_err());
@@ -1545,7 +1581,7 @@ mod tests {
         assert!(
             matches!(e.vote(&id, 1), Err(BuzzError::Failed(m)) if m == "you already voted approve")
         );
-        let o = overview(&e.control, &me, &name, TODAY, NOW);
+        let o = overview(&e.control, &me, &name, &chan, TODAY, NOW);
         let r = o.requests.iter().find(|r| r.id == id).unwrap();
         assert!(r.actions.iter().all(|a| a.blocked.is_some()));
         assert_eq!((r.actions[0].votes, r.actions[0].mine), (1, true));
@@ -1559,7 +1595,7 @@ mod tests {
             "approve".into(),
             Err(anyhow::anyhow!("relay rejected: no")),
         );
-        let o = overview(&e.control, &me, &name, TODAY, NOW);
+        let o = overview(&e.control, &me, &name, &chan, TODAY, NOW);
         let r = o.requests.iter().find(|r| r.id == id).unwrap();
         assert_eq!(r.actions[0].votes, 0);
         assert!(r.actions.iter().all(|a| a.blocked.is_none()));
@@ -1578,6 +1614,39 @@ mod tests {
         assert_eq!(control_value_label(12.4, ControlUnit::Ratio), "12");
         assert_eq!(age(NOW - 59, NOW), "0m");
         assert_eq!(age(NOW - 3 * 86_400, NOW), "3d");
+    }
+
+    /// The strip heads an ask with its channel's name (lucian 12-14: "ask"
+    /// told him nothing); any other request keeps its topic.
+    #[test]
+    fn the_strip_names_an_asks_channel() {
+        let k = Keys::generate();
+        let src = "2130646b-d6c8-4ec3-93e3-36f77bee1a37";
+        let mut b = Board::new(CH);
+        let d = json!({"level": "waiting", "what": "w", "do": "d", "cost": "c",
+            "channel": src, "link": format!("buzz://message?channel={src}&id=m1")});
+        let open = [vec![TAG_ACTION, "go", "👍"], vec![TAG_STATUS, "open"]];
+        let ask = note_ev(&k, "ask", "ask/1", TODAY, "taskbot", NOW - 20, &d, &open);
+        let deploy = note_ev(
+            &k,
+            "deploy",
+            "deploy/1",
+            TODAY,
+            "opsbot",
+            NOW - 10,
+            &json!({"channel": src}),
+            &open,
+        );
+        b.apply(&ask);
+        b.apply(&deploy);
+        let o = overview(&b, "", &|s| s.into(), &chan, TODAY, NOW);
+        let heads: Vec<(&str, Option<&str>)> = o
+            .requests
+            .iter()
+            .map(|r| (r.topic.as_str(), r.channel.as_deref()))
+            .collect();
+        let named = format!("#{src}");
+        assert_eq!(heads, vec![("deploy", None), ("ask", Some(named.as_str()))]);
     }
 
     /// An ask's page opens its source thread (`details.link`), not
@@ -1606,7 +1675,16 @@ mod tests {
         let bad = ask("l", NOW - 10);
         b.apply(&good);
         b.apply(&bad);
-        let page = |e: &Event| note(&b, b.note(&e.id.to_hex()).unwrap(), "", &|s| s.into(), NOW);
+        let page = |e: &Event| {
+            note(
+                &b,
+                b.note(&e.id.to_hex()).unwrap(),
+                "",
+                &|s| s.into(),
+                &chan,
+                NOW,
+            )
+        };
         let p = page(&good);
         assert_eq!(
             (p.link.as_str(), p.link_label.as_str()),
