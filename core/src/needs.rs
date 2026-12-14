@@ -965,10 +965,8 @@ mod tests {
     }
 
     /// Of the watcher's ask-relayed marks in #control only the stale
-    /// sweep's closes an ask (aei ask-watch). Its older `answered` mark (his
-    /// talk in the ask's linked thread, until 2026-12-14) leaves the ask a
-    /// row: it was half-closed, off the card but open. A stale mark from
-    /// anyone else, with no value, or outside #control counts for nothing.
+    /// sweep's closes an ask (aei ask-watch); any other value, a mark not
+    /// the watcher's, a bare tag, or one outside #control counts for nothing.
     #[test]
     fn only_the_watchers_stale_mark_closes_an_ask() {
         let mut w = World::new();
@@ -1033,6 +1031,7 @@ mod tests {
             .map(|n| n.id.as_str())
             .collect();
         assert_eq!(days, [&elsewhere, &bare, &forged, &relayed]);
+        assert_eq!(w.control.topics()[0].open, 4);
         let s = w.control.status(w.control.note(&stale).unwrap());
         assert_eq!(
             (s.status.as_deref(), s.outcome.as_deref()),
