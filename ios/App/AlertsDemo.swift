@@ -16,8 +16,8 @@ enum AlertsDemo {
     }
 
     private static func run() async {
-        let hurting = AskAttributes.ContentState(level: "hurting", count: 5)
-        let waiting = AskAttributes.ContentState(level: "waiting", count: 5)
+        let hurting = AskAttributes.ContentState(level: "hurting", count: 5, latest: "relay 502s on wss://buzz: restart the gateway?")
+        let waiting = AskAttributes.ContentState(level: "waiting", count: 5, latest: "Approve the alerts card change before the 4pm TestFlight cut?")
         // Let the scene come to the foreground first: a request from the
         // background is refused.
         try? await Task.sleep(for: .seconds(2))
