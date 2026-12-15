@@ -840,9 +840,37 @@ mod tests {
             NOW - 75,
         ));
         assert_eq!(keys(&w.rows()), ["hurting"]);
-        w.ctl_reply(&human, &third, "x", &["control-status", "closed", "x"], NOW - 70);
+        // A hurting one is the exception: only its author, the watcher or
+        // lucian closes it (aei review 2026-12-15), so another agent's close
+        // mid-incident does not take it off the card.
+        w.ctl_reply(
+            &human,
+            &third,
+            "x",
+            &["control-status", "closed", "x"],
+            NOW - 70,
+        );
+        assert_eq!(keys(&w.rows()), ["hurting"]);
+        w.ctl_reply(
+            &bot,
+            &third,
+            "fixed",
+            &["control-status", "closed", "done"],
+            NOW - 60,
+        );
         let s = w.control.status(w.control.note(&third).unwrap());
-        assert_eq!(s.outcome.as_deref(), Some("x"));
+        assert_eq!(s.outcome.as_deref(), Some("done"));
+        assert!(w.rows().is_empty());
+        // A waiting one closes by any member's close reply.
+        let fourth = w.ask(&bot, "waiting", "Merge it", NOW - 40);
+        assert_eq!(keys(&w.rows()), ["waiting"]);
+        w.ctl_reply(
+            &human,
+            &fourth,
+            "x",
+            &["control-status", "closed", "x"],
+            NOW - 30,
+        );
         assert!(w.rows().is_empty());
     }
 

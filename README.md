@@ -165,7 +165,8 @@ Asks also come to the phone from aei's own sender (`host/ask-push.py` on infra-b
   with the gateway; both senders push to it.
 - The open asks are the Control chip's open requests. An ask is open until your reaction (any emoji: one of
   its actions' names the outcome, any other closes it `answered`), a `buzz control close` in its #control
-  thread (its author, or the agent working its channel: any #control member, lucian 9041371a), or ask-watch's
+  thread (its author, or the agent working its channel: any #control member, lucian 9041371a; a hurting one only
+  its author, the watcher or you), or ask-watch's
   stale sweep (its `["ask-relayed", "stale"]` mark) closes it; no plain reply closes one, yours included. A closed one
   no longer flags or shows there, nor in the ask topic's days (`needs.rs`, `control.rs`, the sender's
   `Board.open_asks`).
