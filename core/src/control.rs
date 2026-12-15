@@ -640,10 +640,12 @@ impl Board {
     /// approver's reaction, any emoji, on the ask or on an ask ping in its
     /// thread (outcome: the action whose emoji it is, else
     /// [`ASK_ANSWERED`]), a `control-status
-    /// closed <outcome>` reply by the author, or the watcher's stale-sweep
-    /// mark (outcome `stale`). Otherwise open: no other reply closes it, an
-    /// approver's included (lucian 6bdfd0b6, 2026-12-14). Posts anywhere
-    /// else, and closes dated before the note, never close it.
+    /// closed <outcome>` reply in its thread by anyone (only #control's
+    /// members can post there; lucian 9041371a: the agent working the ask's
+    /// channel closes it, not only its author), or the watcher's stale-sweep
+    /// mark (outcome `stale`). Otherwise open: no other reply closes it
+    /// (lucian 6bdfd0b6, 2026-12-14). Posts anywhere else, and closes dated
+    /// before the note, never close it.
     fn ask_status(&self, note: &Note) -> Status {
         let approver = |by: &str| note.approvers.iter().any(|a| a == by);
         let thread = self.replies.get(&note.id).into_iter().flatten();
@@ -664,7 +666,7 @@ impl Board {
                 continue;
             }
             let outcome = match &r.status {
-                Some((s, o)) if s == "closed" && r.by == note.author => {
+                Some((s, o)) if s == "closed" => {
                     o.clone().unwrap_or_else(|| "closed".into())
                 }
                 _ if r.stale => ASK_STALE.into(),

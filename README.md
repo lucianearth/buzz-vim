@@ -164,8 +164,9 @@ Asks also come to the phone from aei's own sender (`host/ask-push.py` on infra-b
   the sender's `ASK_PUSH_CHANNEL`), signed by the logged-in key. The device token is the same one enrolled
   with the gateway; both senders push to it.
 - The open asks are the Control chip's open requests. An ask is open until your reaction (any emoji: one of
-  its actions' names the outcome, any other closes it `answered`), its author's close, or ask-watch's stale
-  sweep (its `["ask-relayed", "stale"]` mark) closes it; no reply closes one, yours included. A closed one
+  its actions' names the outcome, any other closes it `answered`), a `buzz control close` in its #control
+  thread (its author, or the agent working its channel: any #control member, lucian 9041371a), or ask-watch's
+  stale sweep (its `["ask-relayed", "stale"]` mark) closes it; no plain reply closes one, yours included. A closed one
   no longer flags or shows there, nor in the ask topic's days (`needs.rs`, `control.rs`, the sender's
   `Board.open_asks`).
 `ios/run-sim.sh` with `BUZZ_ALERTS_DEMO=1` runs the Live Activity locally on the simulator (hurting,
