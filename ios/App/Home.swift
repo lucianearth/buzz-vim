@@ -146,6 +146,8 @@ struct Home: View {
             settle(tabs)
         }
         .onChange(of: tabs.map(\.id)) { _, _ in settle(client.tabs()) }
+        // A tap on an ask's alert or the asks' card (Model.openControl).
+        .onChange(of: model.controlTaps) { _, _ in go(Control.id) }
         .onChange(of: selected) { _, now in
             Crash.shared.tab = crumbTab(now, tabs)
             Crash.shared.crumb("tab")

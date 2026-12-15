@@ -10,9 +10,8 @@ import UserNotifications
 ///   push-to-start and updated with its own push token;
 /// - Time Sensitive alerts for hurting asks, carrying `ask` and `push_id`
 ///   (NotificationService posts the receipt; the gateway's content-free
-///   wakes carry none of these). No buttons: a tap opens the ask's source
-///   thread (`Notifier`), where lucian answers it, as its Control note
-///   page does.
+///   wakes carry none of these). No buttons: a tap opens the Control tab
+///   (`Notifier`), where lucian answers it (lucian 5a32d06c).
 /// The open asks themselves are tab 0's ask rows (core needs.rs).
 enum Alerts {
     /// At launch, before `didFinishLaunching` returns, so a tap on a
@@ -30,15 +29,6 @@ enum Alerts {
     static func ask(_ info: [AnyHashable: Any]) -> String? {
         guard let id = info["ask"] as? String, AlertLink.isEventId(id) else { return nil }
         return id
-    }
-
-    /// Where a tap on an ask's alert goes: its source thread (ControlNote.link,
-    /// core Note::source_link, as its note page opens) once #control is
-    /// loaded, else its note in #control (core control::DEFAULT_CHANNEL),
-    /// whose page links the thread.
-    static func link(_ ask: String, client: Client?) -> String {
-        client?.controlNote(id: ask)?.link
-            ?? "buzz://message?channel=ee7289a1-e875-43fd-9fdb-42aa5451be05&id=\(ask)"
     }
 }
 

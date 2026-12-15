@@ -809,17 +809,9 @@ mod tests {
             (s.status.as_deref(), s.outcome.as_deref()),
             (Some("closed"), Some("go"))
         );
-        // No reply closes one, his own included (lucian 6bdfd0b6): his
-        // plain reply, his `closed` reply. His reaction or the author's
-        // `closed` reply does.
+        // No plain reply closes one, his own included (lucian 6bdfd0b6).
+        // His reaction or anyone's `closed` reply in its thread does.
         w.ctl_reply(&op, &second, "fine, noted", &[], NOW - 200);
-        w.ctl_reply(
-            &op,
-            &second,
-            "x",
-            &["control-status", "closed", "noted"],
-            NOW - 199,
-        );
         assert_eq!(keys(&w.rows()), ["fyi"]);
         w.ctl_reply(
             &bot,
@@ -833,25 +825,53 @@ mod tests {
         assert_eq!(s.outcome.as_deref(), Some("noted"));
         let third = w.ask(&bot, "hurting", "Prod is down", NOW - 100);
         assert_eq!(keys(&w.rows()), ["hurting"]);
-        // A `closed` reply from someone else doesn't count.
+        // A `closed` reply by someone else in its #control thread counts
+        // too: the agent working its channel closes it (lucian 9041371a);
+        // one outside #control does not.
+        w.control.apply(&ctl_event(
+            &human,
+            9,
+            "x",
+            vec![
+                t(&["h", CH]),
+                t(&["e", &third, "", "root"]),
+                t(&["control-status", "closed", "elsewhere"]),
+            ],
+            NOW - 75,
+        ));
+        assert_eq!(keys(&w.rows()), ["hurting"]);
+        // A hurting one is the exception: only its author, the watcher or
+        // lucian closes it (aei review 2026-12-15), so another agent's close
+        // mid-incident does not take it off the card.
         w.ctl_reply(
             &human,
             &third,
             "x",
-            &["control-status", "closed", "done"],
-            NOW - 60,
+            &["control-status", "closed", "x"],
+            NOW - 70,
         );
         assert_eq!(keys(&w.rows()), ["hurting"]);
         w.ctl_reply(
             &bot,
             &third,
             "fixed",
-            &["control-status", "closed", "withdrawn"],
-            NOW - 50,
+            &["control-status", "closed", "done"],
+            NOW - 60,
+        );
+        let s = w.control.status(w.control.note(&third).unwrap());
+        assert_eq!(s.outcome.as_deref(), Some("done"));
+        assert!(w.rows().is_empty());
+        // A waiting one closes by any member's close reply.
+        let fourth = w.ask(&bot, "waiting", "Merge it", NOW - 40);
+        assert_eq!(keys(&w.rows()), ["waiting"]);
+        w.ctl_reply(
+            &human,
+            &fourth,
+            "x",
+            &["control-status", "closed", "x"],
+            NOW - 30,
         );
         assert!(w.rows().is_empty());
-        let s = w.control.status(w.control.note(&third).unwrap());
-        assert_eq!(s.outcome.as_deref(), Some("withdrawn"));
     }
 
     /// The first close wins: an earlier 👎 before a later close.

@@ -45,6 +45,17 @@ final class Model {
     var scrollTarget: (channel: String, id: String)?
     /// Where Home goes for a tapped channel or message link.
     @ObservationIgnored var follow: (Follow) -> Void = { _ in }
+    /// Bumped by a tap on an ask's alert or the asks' Live Activity: Home
+    /// goes to the Control tab, and Control back to its overview.
+    var controlTaps = 0
+
+    /// A tap on an ask's alert or card: the Control tab, where the open asks
+    /// are (lucian 5a32d06c). Saved as the active tab too, so a tap that
+    /// launched the app (Home not up yet, or still logging in) lands there.
+    func openControl() {
+        UserDefaults.standard.set(Control.id, forKey: "active")
+        controlTaps += 1
+    }
     /// Local notifications for new tab-0 rows.
     private let notifier = Notifier.shared
     /// The relay we're logged in to.

@@ -119,7 +119,7 @@ the new thread in #quick, where the answer comes.
 
 The control chip, last in the tab row after routing, is the terminal's Control view (`C`) in the same
 ops-cockpit style, from the same core: the open requests on top in an amber card, each headed by its topic
-(an ask by its channel's name) with a button per declared action (a tap reacts with that action's emoji, which is the vote; a dim button says why you can't vote it),
+(an ask by its channel's name) with a button per declared action (outlined, filled once you have voted it; a tap reacts with that action's emoji, which is the vote; a dim button says why you can't vote it),
 a tile per topic (status color and glyph, the worst note's line, a 14-day sparkline of the topic's key
 metric), the newest hooks note's gauges (value, baseline, delta in its tone, 14 days) and its seats. A tile
 opens the topic's days, a day its note (the hooks note has its status by day, gauges, trend charts and
@@ -151,12 +151,12 @@ Asks also come to the phone from aei's own sender (`host/ask-push.py` on infra-b
   the highest open ask level: a state and a count, no buttons ("Nothing needs you", "N waiting on you",
   "Prod hurting"), and under it the newest open ask's line (content-state `{level, count, latest}`;
   `latest` is optional, at most two lines shown, on the Lock Screen and the expanded island only); tapping
-  it opens the app. Past the stale-date the sender sets on every start
+  it opens the app on the Control chip (`buzzvim://control`, the app's URL scheme). Past the stale-date the sender sets on every start
   and update (now + 1 h, refreshed every 15 min while it runs) it turns grey and reads "Feed stale" without the ask's line, and the compact and minimal Dynamic Island show the stale glyph (exclamationmark.arrow.circlepath) instead of the count. The sender starts it with
   push-to-start and updates it on the activity's own token (topic
   `com.lucianhymer.buzzvim.push-type.liveactivity`).
-- Time Sensitive alerts for hurting asks, no buttons: a tap opens the ask's source thread (as its
-  Control note page does; its note in #control until #control has loaded). They carry `ask` and
+- Time Sensitive alerts for hurting asks, no buttons: a tap opens the app on the Control chip, its open
+  requests on top (lucian 5a32d06c). They carry `ask` and
   `push_id`; that is how the notification extension tells them from the gateway's content-free wakes.
   For these it changes nothing and posts the delivery receipt.
 - The app posts its tokens (APNs device token, push-to-start, the live activity's) and the extension its
@@ -164,8 +164,10 @@ Asks also come to the phone from aei's own sender (`host/ask-push.py` on infra-b
   the sender's `ASK_PUSH_CHANNEL`), signed by the logged-in key. The device token is the same one enrolled
   with the gateway; both senders push to it.
 - The open asks are the Control chip's open requests. An ask is open until your reaction (any emoji: one of
-  its actions' names the outcome, any other closes it `answered`), its author's close, or ask-watch's stale
-  sweep (its `["ask-relayed", "stale"]` mark) closes it; no reply closes one, yours included. A closed one
+  its actions' names the outcome, any other closes it `answered`), a `buzz control close` in its #control
+  thread (its author, or the agent working its channel: any #control member, lucian 9041371a; a hurting one only
+  its author, the watcher or you), or ask-watch's
+  stale sweep (its `["ask-relayed", "stale"]` mark) closes it; no plain reply closes one, yours included. A closed one
   no longer flags or shows there, nor in the ask topic's days (`needs.rs`, `control.rs`, the sender's
   `Board.open_asks`).
 `ios/run-sim.sh` with `BUZZ_ALERTS_DEMO=1` runs the Live Activity locally on the simulator (hurting,

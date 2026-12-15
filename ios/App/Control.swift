@@ -48,6 +48,8 @@ struct ControlView: View {
             }
         }
         .clipped()
+        // A tap on an ask's alert or the asks' card lands on the overview's open asks.
+        .onChange(of: model.controlTaps) { _, _ in path = [] }
         .onAppear {
             // Once per page; pull down to read it again.
             if !asked {
@@ -278,8 +280,10 @@ private struct RequestBlock: View {
     }
 }
 
-/// An action as a button: the first filled green, the rest outlined amber;
-/// dim when you can't vote it (a tap still says why).
+/// An action as a button, outlined (the first green, the rest amber) and
+/// filled only once you have voted it, so no choice looks taken before you
+/// make one (lucian 53c28382); dim when you can't vote it (a tap still says
+/// why).
 private struct ActionButton: View {
     let action: ControlAction
     let primary: Bool
@@ -289,6 +293,7 @@ private struct ActionButton: View {
     var body: some View {
         let a = action
         let color = primary ? theme.ok : theme.warn
+        let filled = a.mine
         Button(action: tap) {
             HStack(spacing: 8) {
                 Text(a.emoji)
@@ -299,15 +304,15 @@ private struct ActionButton: View {
                         .font(.small)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
-                        .background(primary ? theme.onAccent.opacity(0.15) : color.opacity(0.15),
+                        .background(filled ? theme.onAccent.opacity(0.15) : color.opacity(0.15),
                                     in: Capsule())
                 }
             }
-            .foregroundStyle(primary ? theme.onAccent : color)
+            .foregroundStyle(filled ? theme.onAccent : color)
             .padding(.horizontal, 18)
             .frame(minHeight: 44)
-            .background(primary ? color : Color.clear, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(color, lineWidth: primary ? 0 : 1.5))
+            .background(filled ? color : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(color, lineWidth: filled ? 0 : 1.5))
             .opacity(a.blocked == nil ? 1 : 0.5)
             .contentShape(Rectangle())
         }

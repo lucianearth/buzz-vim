@@ -12,6 +12,10 @@ struct BuzzVimApp: App {
             Root()
                 .environment(model)
                 .modifier(Themed())
+                // A tap on the asks' Live Activity (AlertsWidget, AskLink.control).
+                .onOpenURL { url in
+                    if url == AskLink.control { model.openControl() }
+                }
         }
         .onChange(of: phase) { _, now in
             switch now {
