@@ -10,7 +10,8 @@ struct AlertsWidgets: WidgetBundle {
 /// The Lock Screen card, in the highest open level's color: a state and a
 /// count, no buttons ("Nothing needs you", "N waiting on you", "Prod
 /// hurting"), and under it the newest open ask's line when the sender sends
-/// one. Tapping the card opens Buzz Vim, whose tab 0 lists every open ask.
+/// one. Tapping the card or the island opens Buzz Vim on its Control tab
+/// (`AskLink.control`), where every open ask is.
 /// The expanded Dynamic Island shows the same.
 ///
 /// Past the stale-date the sender puts on every update (ask-push, aei
@@ -27,6 +28,7 @@ struct AskActivity: Widget {
                 .padding(.vertical, 14)
                 .activityBackgroundTint(Level.color(level))
                 .activitySystemActionForegroundColor(.white)
+                .widgetURL(AskLink.control)
         } dynamicIsland: { context in
             let s = context.state
             let level = Level.shown(s.level, stale: context.isStale)
@@ -53,6 +55,7 @@ struct AskActivity: Widget {
                 }
             }
             .keylineTint(Level.color(level))
+            .widgetURL(AskLink.control)
         }
     }
 }

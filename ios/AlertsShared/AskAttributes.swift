@@ -23,6 +23,13 @@ struct AskAttributes: ActivityAttributes {
     }
 }
 
+/// The link a tap on the card or the island opens: Buzz Vim on its Control
+/// tab, where the open asks are (lucian 5a32d06c). The app registers the
+/// `buzzvim` scheme (project.yml) and handles it in `BuzzVimApp`.
+enum AskLink {
+    static let control = URL(string: "buzzvim://control")!
+}
+
 /// How a level looks: the card's color and glyph, readable across a room.
 enum Level {
     static func color(_ level: String) -> Color {

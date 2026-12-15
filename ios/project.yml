@@ -47,6 +47,10 @@ targets:
         AlertAppChannel: $(ALERT_APP_CHANNEL)
         # The asks' Live Activity (AlertsWidget), started by ask-push.
         NSSupportsLiveActivities: true
+        # buzzvim://control: a tap on the asks' Live Activity opens the Control tab (AskLink).
+        CFBundleURLTypes:
+          - CFBundleURLName: com.lucianhymer.buzzvim
+            CFBundleURLSchemes: [buzzvim]
         NSCameraUsageDescription: Scan the pairing code Buzz Desktop shows, to log in.
         NSFaceIDUsageDescription: Face ID unlocks a sealed secret before it shows.
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]

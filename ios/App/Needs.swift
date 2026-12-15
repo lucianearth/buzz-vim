@@ -2,8 +2,8 @@ import SwiftUI
 import UserNotifications
 
 /// The notification center's delegate for ask-push's ASK alerts
-/// (Alerts.swift): a tap opens the ask's source thread; any other tap (a
-/// push) opens its link. The
+/// (Alerts.swift): a tap opens the Control tab, where the open asks are
+/// (lucian 5a32d06c); any other tap (a push) opens its link. The
 /// watcher's state no longer notifies locally: a channel waits on him
 /// through an ask, and ask-push pushes those.
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
@@ -31,11 +31,19 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         let info = response.notification.request.content.userInfo
-        let ask = Alerts.ask(info)
+        let ask = Alerts.ask(info) != nil
         DispatchQueue.main.async {
+            if ask {
+                // Before any login too: the saved tab is where Home opens.
+                if let m = self.model {
+                    m.openControl()
+                } else {
+                    UserDefaults.standard.set(Control.id, forKey: "active")
+                }
+                return completionHandler()
+            }
             guard let m = self.model, let c = m.client else { return completionHandler() }
-            if let link = ask.map({ Alerts.link($0, client: c) }) ?? info["link"] as? String,
-               let f = c.follow(url: link) {
+            if let link = info["link"] as? String, let f = c.follow(url: link) {
                 m.follow(f)
             }
             completionHandler()
