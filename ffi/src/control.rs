@@ -431,7 +431,7 @@ pub(crate) fn overview(
     today: &str,
     now: u64,
 ) -> ControlOverview {
-    let open = board.open_requests();
+    let open = board.card_requests();
     let days = control::days_ending(today, control::SPARK_DAYS);
     let hooks = board.newest_hooks();
     let seats = hooks

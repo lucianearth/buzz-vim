@@ -862,7 +862,7 @@ impl App {
     pub fn control_overview(&self) -> (Vec<String>, Vec<String>) {
         let reqs = self
             .control
-            .open_requests()
+            .card_requests()
             .iter()
             .take(crate::control::STRIP_MAX)
             .map(|n| n.id.clone())

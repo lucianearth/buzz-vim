@@ -500,7 +500,7 @@ fn draw_overview(f: &mut Frame, app: &mut App, area: Rect) {
     let mut y = body.y;
     let buf = f.buffer_mut();
     // The requests strip.
-    let all = app.control.open_requests().len();
+    let all = app.control.card_requests().len();
     if reqs.is_empty() {
         let msg = if app.control.note_ids().is_empty() {
             format!(
