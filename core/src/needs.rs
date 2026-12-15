@@ -211,13 +211,14 @@ pub fn top_ask(rows: &[Row]) -> Option<AskLevel> {
 }
 
 /// One row per open ask on `control` that names `op` as an approver (only
-/// those can he close): by level (hurting first), then newest first. Its
+/// those can he close) and the ask manager has not hidden ([`Board::hidden`]),
+/// from its asker (the watcher raises the manager's asks for an agent): by level (hurting first), then newest first. Its
 /// channel is the ask's source channel and it opens the source thread
 /// ([`crate::control::Note::source_link`]); without a usable link, the
 /// source channel itself.
 fn ask_rows(control: &Board, op: &str) -> Vec<Row> {
     let mut asks: Vec<(AskLevel, &crate::control::Note)> = control
-        .open_requests()
+        .card_requests()
         .into_iter()
         .filter(|n| n.approvers.iter().any(|a| a == op))
         .filter_map(|n| Some((n.ask_level()?, n)))
@@ -235,7 +236,7 @@ fn ask_rows(control: &Board, op: &str) -> Vec<Row> {
             Row {
                 reason: Reason::Ask(level),
                 channel: n.ask_channel().unwrap_or_default().to_string(),
-                who: n.author.clone(),
+                who: n.asker.clone().unwrap_or_else(|| n.author.clone()),
                 text: one_line(what.unwrap_or_default()),
                 at: n.created_at,
                 message,
@@ -1055,6 +1056,102 @@ mod tests {
         assert_eq!(
             (s.status.as_deref(), s.outcome.as_deref()),
             (Some("closed"), Some("stale"))
+        );
+    }
+
+    /// The ask manager's card mark (aei ask-manager.py, the watcher seat's
+    /// `["ask-gate", "hidden"|"shown", why]` reply, the newest winning)
+    /// takes an open ask off the card and the Control strip, as ask-push
+    /// does; the ask stays open. A mark not the watcher's counts for
+    /// nothing. The manager's own asks show their asker, not the watcher.
+    #[test]
+    fn the_ask_managers_hidden_mark_takes_an_ask_off_the_card() {
+        let mut w = World::new();
+        let (bot, watcher) = (w.bot.clone(), w.watcher.clone());
+        let hidden = w.ask(&bot, "waiting", "settled since", NOW - 610);
+        let shown = w.ask(&bot, "waiting", "his again", NOW - 600);
+        let forged = w.ask(&bot, "waiting", "forged mark", NOW - 590);
+        let seat = nostr::PublicKey::from_hex(crate::checklist::DEFAULT_WATCHER).unwrap();
+        let as_seat = |ev: Event| {
+            Event::new(
+                ev.id,
+                seat,
+                ev.created_at,
+                ev.kind,
+                ev.tags,
+                ev.content,
+                ev.sig,
+            )
+        };
+        let mark = |root: &str, value: &str, at: u64, seat_signed: bool, who: &Keys| {
+            let ev = ctl_event(
+                who,
+                9,
+                "Off lucian's card",
+                vec![
+                    t(&["h", CTL]),
+                    t(&["e", root, "", "root"]),
+                    t(&["ask-gate", value, "why"]),
+                ],
+                at,
+            );
+            if seat_signed { as_seat(ev) } else { ev }
+        };
+        for m in [
+            mark(&hidden, "hidden", NOW - 500, true, &watcher),
+            mark(&shown, "hidden", NOW - 500, true, &watcher),
+            mark(&shown, "shown", NOW - 400, true, &watcher),
+            mark(&forged, "hidden", NOW - 500, false, &bot),
+        ] {
+            w.control.apply(&m);
+        }
+        let got: Vec<String> = w.rows().iter().map(|r| r.key.clone()).collect();
+        assert_eq!(got, [&forged, &shown].map(|id| format!("ask:{id}")));
+        let card: Vec<&str> = w
+            .control
+            .card_requests()
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(card, [&forged, &shown]);
+        // still open: only a close closes it
+        let s = w.control.status(w.control.note(&hidden).unwrap());
+        assert_eq!(s.status.as_deref(), Some("open"));
+        assert_eq!(w.control.open_requests().len(), 3);
+
+        // An ask the manager raised (watcher seat) for an agent: its row is the agent's.
+        let d = serde_json::json!({"level": "waiting", "what": "pick A or B", "do": "say which",
+            "cost": "the lane waits", "channel": CH, "link": format!("buzz://message?channel={CH}")});
+        let op = World::pk(&w.op);
+        let content = format!("ask\n\n{}\n{d:#}\n```", crate::control::DETAILS_FENCE);
+        let bot_hex = World::pk(&bot);
+        let tags = |asker: &str| {
+            vec![
+                t(&["h", CTL]),
+                t(&["control-topic", "ask"]),
+                t(&["control-schema", "ask/1"]),
+                t(&["control-status", "open"]),
+                t(&["control-approver", &op]),
+                t(&["control-action", "go", "👍"]),
+                t(&["control-asker", asker]),
+            ]
+        };
+        let raised = as_seat(ctl_event(&watcher, 9, &content, tags(&bot_hex), NOW - 300));
+        assert!(w.control.apply(&raised));
+        let posed = ctl_event(&bot, 9, &content, tags(&World::pk(&w.human)), NOW - 290);
+        assert!(w.control.apply(&posed));
+        let who = |id: &str| {
+            w.rows()
+                .into_iter()
+                .find(|r| r.key == format!("ask:{id}"))
+                .unwrap()
+                .who
+        };
+        assert_eq!(who(&raised.id.to_hex()), bot_hex);
+        assert_eq!(
+            who(&posed.id.to_hex()),
+            bot_hex,
+            "control-asker counts on the watcher's notes only"
         );
     }
 

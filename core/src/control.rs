@@ -47,6 +47,14 @@ pub const TAG_ASK_PING: &str = "ask-ping";
 pub const TAG_ASK_RELAYED: &str = "ask-relayed";
 /// The stale sweep's outcome: the one [`TAG_ASK_RELAYED`] value that closes.
 pub const ASK_STALE: &str = "stale";
+/// The ask manager's card mark (aei ask-manager.py, the watcher's replies in
+/// an ask's thread): `[TAG_ASK_GATE, "hidden" | "shown", why]`, the newest
+/// winning. Hidden takes an open ask off lucian's card (the next move is not
+/// his, lucian 615ec57c); it stays open until a close ([`Board::hidden`]).
+pub const TAG_ASK_GATE: &str = "ask-gate";
+/// The ask manager raises a sent request's ask with the watcher key for its
+/// asker: `[TAG_ASK_ASKER, <pubkey>]`, believed on the watcher's notes only.
+pub const TAG_ASK_ASKER: &str = "control-asker";
 /// The outcome of an approver's reaction whose emoji is none of the ask's
 /// actions: any reaction of his closes it (lucian, 2026-12-14).
 pub const ASK_ANSWERED: &str = "answered";
@@ -89,6 +97,9 @@ pub struct Note {
     pub actions: Vec<Action>,
     /// Lowercase hex.
     pub approvers: Vec<String>,
+    /// Whom the ask is for, when the watcher raised it for an agent
+    /// ([`TAG_ASK_ASKER`]); None on anyone else's note.
+    pub asker: Option<String>,
     pub media: Vec<Media>,
     pub summary: String,
     /// The parsed details, or why they couldn't be read.
@@ -290,6 +301,13 @@ pub fn parse_note(ev: &Event) -> Option<Note> {
         approvers: tag_rows(ev, TAG_APPROVER)
             .filter_map(|s| s.get(1).map(|p| p.to_ascii_lowercase()))
             .collect(),
+        asker: first(ev, TAG_ASK_ASKER)
+            .map(|p| p.to_ascii_lowercase())
+            .filter(|p| {
+                crate::checklist::WATCHERS.contains(&ev.pubkey.to_hex().as_str())
+                    && p.len() == 64
+                    && p.bytes().all(|b| b.is_ascii_hexdigit())
+            }),
         media: Message::from_event(ev).media,
         summary,
         details,
@@ -314,6 +332,9 @@ struct Reply {
     ping: bool,
     /// The watcher's stale-sweep mark (`[TAG_ASK_RELAYED, ASK_STALE]`).
     stale: bool,
+    /// The watcher's card mark ([`TAG_ASK_GATE`]): Some(false) hidden,
+    /// Some(true) shown.
+    card: Option<bool>,
 }
 
 /// A request's status now.
@@ -389,6 +410,15 @@ impl Board {
                         stale: crate::checklist::WATCHERS.contains(&ev.pubkey.to_hex().as_str())
                             && tag_rows(ev, TAG_ASK_RELAYED)
                                 .any(|s| s.get(1).is_some_and(|v| v == ASK_STALE)),
+                        card: if crate::checklist::WATCHERS.contains(&ev.pubkey.to_hex().as_str()) {
+                            tag_rows(ev, TAG_ASK_GATE).find_map(|s| match s.get(1)?.as_str() {
+                                "hidden" => Some(false),
+                                "shown" => Some(true),
+                                _ => None,
+                            })
+                        } else {
+                            None
+                        },
                     });
                     return true;
                 }
@@ -1430,6 +1460,29 @@ impl Board {
             .collect();
         v.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
         v
+    }
+
+    /// The open requests on lucian's card, newest first: open
+    /// ([`Board::open_requests`]) and not hidden by the ask manager
+    /// ([`Board::hidden`]). The Control strip and the Needs rows read these.
+    pub fn card_requests(&self) -> Vec<&Note> {
+        let mut v = self.open_requests();
+        v.retain(|n| !self.hidden(n));
+        v
+    }
+
+    /// Whether the ask manager's newest card mark on the note
+    /// ([`TAG_ASK_GATE`], the watcher's) took it off lucian's card. The
+    /// note stays open; only the card (the Needs rows) leaves it out, as
+    /// aei ask-watch `Board.card_asks` and ask-push do.
+    pub fn hidden(&self, n: &Note) -> bool {
+        self.replies
+            .get(&n.id)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| Some(((r.at, &r.id), r.card?)))
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .is_some_and(|(_, shown)| !shown)
     }
 
     /// Open ([`Board::status`]).
