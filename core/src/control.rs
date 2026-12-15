@@ -49,12 +49,18 @@ pub const TAG_ASK_RELAYED: &str = "ask-relayed";
 pub const ASK_STALE: &str = "stale";
 /// The ask manager's card mark (aei ask-manager.py, the watcher's replies in
 /// an ask's thread): `[TAG_ASK_GATE, "hidden" | "shown", why]`, the newest
-/// winning. Hidden takes an open ask off lucian's card (the next move is not
+/// (by created_at, then id) winning; only "hidden" hides, any other value
+/// reads as shown. Hidden takes an open ask off lucian's card (the next move is not
 /// his, lucian 615ec57c); it stays open until a close ([`Board::hidden`]).
 pub const TAG_ASK_GATE: &str = "ask-gate";
 /// The ask manager raises a sent request's ask with the watcher key for its
 /// asker: `[TAG_ASK_ASKER, <pubkey>]`, believed on the watcher's notes only.
 pub const TAG_ASK_ASKER: &str = "control-asker";
+/// chip, the fleet's poster key (aei ask-watch `CHIP`): converge and
+/// unpromoted-watch raise their asks with it ([`Note::machine_ask`]).
+pub const CHIP: &str = "f708a2af2c0b6f64abb2dffbdc9b1f1e43a7d166a583bce5ce19f83afdd95e6a";
+/// The sources whose asks chip raises for a job that holds on them.
+pub const MACHINE_SOURCES: &[&str] = &["converge", "unpromoted-watch"];
 /// The outcome of an approver's reaction whose emoji is none of the ask's
 /// actions: any reaction of his closes it (lucian, 2026-12-14).
 pub const ASK_ANSWERED: &str = "answered";
@@ -107,6 +113,18 @@ pub struct Note {
 }
 
 impl Note {
+    /// A machine ask (aei ask-watch `machine_ask`): a converge or
+    /// unpromoted-watch ask chip raised (its asker: [`Note::asker`] on the
+    /// watcher's notes, else its author). Its job holds on it while it is
+    /// open and reads a close as done (converge: a closed edge ask =
+    /// applied), so only chip or an approver may close it by reply.
+    pub fn machine_ask(&self) -> bool {
+        self.source
+            .as_deref()
+            .is_some_and(|s| MACHINE_SOURCES.contains(&s))
+            && self.asker.as_deref().unwrap_or(&self.author) == CHIP
+    }
+
     /// Where a well-formed ask came from: its `link`, when that is a
     /// message link into its own `channel`; None otherwise.
     pub fn source_link(&self) -> Option<&str> {
@@ -332,8 +350,8 @@ struct Reply {
     ping: bool,
     /// The watcher's stale-sweep mark (`[TAG_ASK_RELAYED, ASK_STALE]`).
     stale: bool,
-    /// The watcher's card mark ([`TAG_ASK_GATE`]): Some(false) hidden,
-    /// Some(true) shown.
+    /// The watcher's card mark ([`TAG_ASK_GATE`], its first with a value):
+    /// Some(false) hidden, Some(true) any other value (shown).
     card: Option<bool>,
 }
 
@@ -411,11 +429,8 @@ impl Board {
                             && tag_rows(ev, TAG_ASK_RELAYED)
                                 .any(|s| s.get(1).is_some_and(|v| v == ASK_STALE)),
                         card: if crate::checklist::WATCHERS.contains(&ev.pubkey.to_hex().as_str()) {
-                            tag_rows(ev, TAG_ASK_GATE).find_map(|s| match s.get(1)?.as_str() {
-                                "hidden" => Some(false),
-                                "shown" => Some(true),
-                                _ => None,
-                            })
+                            // Only "hidden" hides; any other value reads as shown.
+                            tag_rows(ev, TAG_ASK_GATE).find_map(|s| Some(s.get(1)? != "hidden"))
                         } else {
                             None
                         },
@@ -675,14 +690,20 @@ impl Board {
     /// channel closes it, not only its author) except on a hurting ask, where
     /// only its author's, the watcher's or an approver's (lucian) counts:
     /// another agent's close mid-incident would stop his pings and card
-    /// (aei review 2026-12-15), or the watcher's stale-sweep
+    /// (aei review 2026-12-15), and on a machine ask ([`Note::machine_ask`])
+    /// only chip's or an approver's counts: its job reads a close as done
+    /// (aei 62936283 review); or the watcher's stale-sweep
     /// mark (outcome `stale`). Otherwise open: no other reply closes it
     /// (lucian 6bdfd0b6, 2026-12-14). Posts anywhere else, and closes dated
     /// before the note, never close it.
     fn ask_status(&self, note: &Note) -> Status {
         let approver = |by: &str| note.approvers.iter().any(|a| a == by);
         let hurting = note.ask_level() == Some(AskLevel::Hurting);
+        let machine = note.machine_ask();
         let may_close = |by: &str| {
+            if machine {
+                return by == CHIP || approver(by);
+            }
             !hurting
                 || by == note.author
                 || crate::checklist::WATCHERS.contains(&by)
@@ -2055,16 +2076,144 @@ mod tests {
     /// `ev` as the watcher seat's: same id and fields, its key (the board
     /// matches the pubkey; nothing here checks the signature).
     fn as_watcher(ev: Event) -> Event {
-        let watcher = nostr::PublicKey::from_hex(crate::checklist::DEFAULT_WATCHER).unwrap();
+        as_key(ev, crate::checklist::DEFAULT_WATCHER)
+    }
+
+    /// `ev` as `hex`'s (see [`as_watcher`]).
+    fn as_key(ev: Event, hex: &str) -> Event {
+        let pk = nostr::PublicKey::from_hex(hex).unwrap();
         Event::new(
             ev.id,
-            watcher,
+            pk,
             ev.created_at,
             ev.kind,
             ev.tags,
             ev.content,
             ev.sig,
         )
+    }
+
+    /// An ask from `source` by `keys` naming `op`, with `extra` tags.
+    fn ask_from(keys: &Keys, op: &str, source: &str, extra: &[&[&str]], at: u64) -> Event {
+        let d = ask_details();
+        let content = format!("Waiting on you: x\n\n{DETAILS_FENCE}\n{d:#}\n```");
+        let ap = [TAG_APPROVER, op];
+        let src = [TAG_SOURCE, source];
+        let mut tags: Vec<&[&str]> = vec![
+            &["h", CH],
+            &[TAG_TOPIC, ASK_TOPIC],
+            &[TAG_DAY, "2026-12-07"],
+            &src,
+            &[TAG_STATUS, "open"],
+            &ap,
+            &[TAG_ACTION, "go", "👍"],
+        ];
+        tags.extend_from_slice(extra);
+        ev(keys, 9, &content, &tags, at)
+    }
+
+    /// A reply by `keys` in `root`'s thread with `extra` tags.
+    fn thread_reply(keys: &Keys, root: &Event, extra: &[&[&str]], at: u64) -> Event {
+        let root = root.id.to_hex();
+        let e = ["e", root.as_str(), "", "root"];
+        let mut tags: Vec<&[&str]> = vec![&["h", CH], &e];
+        tags.extend_from_slice(extra);
+        ev(keys, 9, "reply", &tags, at)
+    }
+
+    #[test]
+    fn a_chip_converge_or_unpromoted_watch_ask_closes_only_by_chip_or_an_approver() {
+        // aei 62936283 review: converge reads a closed edge ask as applied,
+        // so a third party's close on chip's machine ask must not count.
+        let (keys, lucian, agent) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let op = lucian.public_key().to_hex();
+        let close: &[&[&str]] = &[&[TAG_STATUS, "closed", "applied"]];
+        let asker = [TAG_ASK_ASKER, CHIP];
+        // (the ask, then whether a close by agent / chip / lucian / the
+        // watcher closes it)
+        let status = |ask: &Event, by: &Event| {
+            let mut b = Board::new(CH);
+            b.apply(ask);
+            b.apply(by);
+            b.status(b.note(&ask.id.to_hex()).unwrap()).status.unwrap()
+        };
+        let cases = [
+            // chip's own converge ask.
+            (
+                as_key(ask_from(&keys, &op, "converge", &[], 10), CHIP),
+                true,
+            ),
+            // The watcher raised it for chip (unpromoted-watch).
+            (
+                as_watcher(ask_from(&keys, &op, "unpromoted-watch", &[&asker], 10)),
+                true,
+            ),
+            // Not chip's: anyone's close counts.
+            (ask_from(&keys, &op, "converge", &[], 10), false),
+            // chip's, another source: anyone's close counts.
+            (
+                as_key(ask_from(&keys, &op, "taskbot", &[], 10), CHIP),
+                false,
+            ),
+        ];
+        for (ask, machine) in cases {
+            let src = ask_label(&ask);
+            let third = thread_reply(&agent, &ask, close, 20);
+            let by_chip = as_key(thread_reply(&agent, &ask, close, 20), CHIP);
+            let by_lucian = thread_reply(&lucian, &ask, close, 20);
+            let by_watcher = as_watcher(thread_reply(&agent, &ask, close, 20));
+            let want_third = if machine { "open" } else { "closed" };
+            assert_eq!(status(&ask, &third), want_third, "{src} third party");
+            assert_eq!(status(&ask, &by_watcher), want_third, "{src} watcher");
+            assert_eq!(status(&ask, &by_chip), "closed", "{src} chip");
+            assert_eq!(status(&ask, &by_lucian), "closed", "{src} lucian");
+            // The watcher's stale mark is unchanged: it closes.
+            let stale = as_watcher(thread_reply(
+                &agent,
+                &ask,
+                &[&[TAG_ASK_RELAYED, ASK_STALE]],
+                20,
+            ));
+            assert_eq!(status(&ask, &stale), "closed", "{src} stale");
+        }
+    }
+
+    fn ask_label(ev: &Event) -> String {
+        let n = parse_note(ev).unwrap();
+        format!("{:?} by {}", n.source, n.asker.unwrap_or(n.author))
+    }
+
+    #[test]
+    fn an_unknown_newest_ask_gate_mark_reads_as_shown() {
+        let (keys, lucian) = (Keys::generate(), Keys::generate());
+        let op = lucian.public_key().to_hex();
+        let ask = ask_from(&keys, &op, "taskbot", &[], 10);
+        let mark = |v: &str, at: u64| {
+            as_watcher(thread_reply(&keys, &ask, &[&[TAG_ASK_GATE, v, "why"]], at))
+        };
+        let hidden = |marks: &[&Event]| {
+            let mut b = Board::new(CH);
+            b.apply(&ask);
+            for m in marks {
+                b.apply(m);
+            }
+            let n = b.note(&ask.id.to_hex()).unwrap().clone();
+            (b.hidden(&n), b.card_requests().len())
+        };
+        assert_eq!(hidden(&[&mark("hidden", 20)]), (true, 0));
+        // A newer mark with a value the reader doesn't know: not hidden.
+        assert_eq!(
+            hidden(&[&mark("hidden", 20), &mark("later", 21)]),
+            (false, 1)
+        );
+        // An older unknown one doesn't undo a newer hidden.
+        assert_eq!(
+            hidden(&[&mark("later", 20), &mark("hidden", 21)]),
+            (true, 0)
+        );
+        // Not the watcher's: ignored.
+        let forged = thread_reply(&keys, &ask, &[&[TAG_ASK_GATE, "shown"]], 22);
+        assert_eq!(hidden(&[&mark("hidden", 20), &forged]), (true, 0));
     }
 
     #[test]
