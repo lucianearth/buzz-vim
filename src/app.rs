@@ -2380,14 +2380,37 @@ impl App {
     /// message's images.
     fn open_in_os(&mut self) {
         let mut current = 0;
+        let images = |m: &crate::model::Message| -> Vec<String> {
+            m.media
+                .iter()
+                .filter(|x| x.mime.starts_with("image/"))
+                .map(|x| x.url.clone())
+                .collect()
+        };
         let urls = if self.focus == Pane::Thread {
-            let (list, start) = self.pane_images();
-            // The one on screen in the viewer, else the selected message's.
+            // One message's images: the message whose image is in the viewer,
+            // else the selected message. Opened on the one in the viewer.
+            let ids = self.thread_ids();
+            let id = self
+                .viewer
+                .as_ref()
+                .and_then(|v| {
+                    ids.iter().find(|mid| {
+                        self.store
+                            .find_message(mid)
+                            .is_some_and(|(_, m)| m.media.iter().any(|x| &x.url == v))
+                    })
+                })
+                .cloned()
+                .or_else(|| self.cursor_message());
+            let list = id
+                .and_then(|id| self.store.find_message(&id))
+                .map(|(_, m)| images(m))
+                .unwrap_or_default();
             current = self
                 .viewer
                 .as_ref()
                 .and_then(|v| list.iter().position(|u| u == v))
-                .or(start)
                 .unwrap_or(0);
             list
         } else if let Some(u) = self.viewer.clone() {
@@ -2395,13 +2418,7 @@ impl App {
         } else {
             self.cursor_message()
                 .and_then(|id| self.store.find_message(&id))
-                .map(|(_, m)| {
-                    m.media
-                        .iter()
-                        .filter(|x| x.mime.starts_with("image/"))
-                        .map(|x| x.url.clone())
-                        .collect()
-                })
+                .map(|(_, m)| images(m))
                 .unwrap_or_default()
         };
         if urls.is_empty() {
@@ -3706,11 +3723,23 @@ mod tests {
         assert!(["a", "b", "c", "d"].iter().all(|u| loads.contains(u)));
         assert!(!loads.contains(&"top"));
         app.actions.clear();
-        // O in a thread: every image in it, in thread order, opened on the
-        // one in the viewer.
+        // O in a thread: only the images of the message in the viewer,
+        // opened on the one in the viewer.
         app.on_key(KeyEvent::from(KeyCode::Char('O')));
         assert!(matches!(app.actions.last(),
-            Some(Action::OpenImages { urls, current: 1 }) if urls == &["a", "b", "c", "d"]));
+            Some(Action::OpenImages { urls, current: 0 }) if urls == &["b", "c"]));
+        // Paged on to the next message's image: that message's images.
+        app.mode = Mode::Normal;
+        app.viewer = Some("c".into());
+        app.on_key(KeyEvent::from(KeyCode::Char('O')));
+        assert!(matches!(app.actions.last(),
+            Some(Action::OpenImages { urls, current: 1 }) if urls == &["b", "c"]));
+        // No viewer: the selected message's images.
+        app.viewer = None;
+        app.thread_selected = Some("r2".into());
+        app.on_key(KeyEvent::from(KeyCode::Char('O')));
+        assert!(matches!(app.actions.last(),
+            Some(Action::OpenImages { urls, current: 0 }) if urls == &["d"]));
         // In the channel: just the selected message's.
         app.mode = Mode::Normal;
         app.viewer = None;

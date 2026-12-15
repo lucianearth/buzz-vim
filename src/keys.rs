@@ -106,7 +106,7 @@ const MESSAGES: Section = (
         ("+", "👍", Help),
         ("⏎ l →", "open thread", Help),
         ("o", "image", Both),
-        ("O", "images in Preview", Help),
+        ("O", "message's images in Preview", Help),
         ("f", "links", Both),
         ("⌫ ^o", "back from link", Help),
         ("^v", "paste image or file", Help),
