@@ -36,8 +36,10 @@ struct ComposeBar: View {
                 set: { model.drafts[key] = $0.isEmpty ? nil : $0 })
     }
 
+    /// Not while a batch is still going up: the rest would land after the
+    /// send and ride along with the next message.
     private var canSend: Bool {
-        !text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        uploading == nil && !text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
     }
 
     /// The sticky agents here. A thread nobody has changed yet starts with
@@ -63,7 +65,7 @@ struct ComposeBar: View {
                         .foregroundStyle(theme.text)
                         .padding(.horizontal, 9).padding(.vertical, 5)
                         .background(theme.idle, in: Capsule())
-                        .onTapGesture { attachments = [] }
+                        .onTapGesture { if uploading == nil { attachments = [] } }
                         .accessibilityLabel("\(attachments.count) attached, tap to remove")
                     }
                     if let u = uploading {
@@ -315,19 +317,25 @@ struct ComposeBar: View {
         if !ok.isEmpty { pending = PendingBatch(items: ok) }
     }
 
-    /// One after another; a failure is said and the rest still go up.
+    /// One after another; failures are said once at the end and the rest
+    /// still go up.
     private func upload(_ items: [PendingUpload]) {
         uploading = (0, items.count)
         Task {
+            var failed: [String] = []
             for (i, p) in items.enumerated() {
                 uploading = (i, items.count)
                 do {
                     attachments.append(try await client.upload(bytes: p.data, mime: p.mime))
                 } catch let BuzzError.Failed(message) {
-                    model.say("upload failed: \(message)")
+                    failed.append(message)
                 } catch {
-                    model.say("upload failed: \(error.localizedDescription)")
+                    failed.append(error.localizedDescription)
                 }
+            }
+            if let why = failed.last {
+                model.say(items.count == 1 ? "upload failed: \(why)"
+                          : "\(failed.count) of \(items.count) uploads failed: \(why)")
             }
             uploading = nil
             focused = true
