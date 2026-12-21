@@ -4,8 +4,9 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// One thin bar at the bottom. It grows as you type; the paperclip and the
-/// send arrow show once you are writing. A photo uploads only after you say
-/// yes on the sheet. Agents you @mention stay on as chips and every send
+/// send arrow show once you are writing. Photos (several at once from the
+/// picker) upload only after you say yes on the sheet, and show as one
+/// count, so the bar keeps its height however many you attach. Agents you @mention stay on as chips and every send
 /// here goes to them until you tap one off. While typing, a row of keys
 /// sits on the keyboard: @, #, code fence, tab moves, hide. Pasting an
 /// image (a screenshot, a copied photo) opens the same upload sheet.
@@ -19,9 +20,10 @@ struct ComposeBar: View {
     @Environment(\.nav) private var nav
     @State private var focused = false
     @State private var attachments: [Attachment] = []
-    @State private var picked: PhotosPickerItem?
-    @State private var pending: PendingUpload?
-    @State private var uploading = false
+    @State private var picked: [PhotosPickerItem] = []
+    @State private var pending: PendingBatch?
+    /// While a batch uploads: how many are up, out of how many.
+    @State private var uploading: (done: Int, of: Int)?
     @State private var choosingPhoto = false
     /// Request secret: what it is for, asked in an alert.
     @State private var asking = false
@@ -50,22 +52,24 @@ struct ComposeBar: View {
             if !audience.isEmpty {
                 chips
             }
-            if !attachments.isEmpty || uploading {
+            if !attachments.isEmpty || uploading != nil {
                 HStack(spacing: 6) {
-                    ForEach(attachments, id: \.url) { a in
+                    if !attachments.isEmpty {
                         HStack(spacing: 4) {
                             Image(systemName: "photo").font(.small)
-                            Text("image").font(.small)
+                            Text(attachments.count == 1 ? "1 image" : "\(attachments.count) images").font(.small)
                             Image(systemName: "xmark").font(.tiny)
                         }
                         .foregroundStyle(theme.text)
                         .padding(.horizontal, 9).padding(.vertical, 5)
                         .background(theme.idle, in: Capsule())
-                        .onTapGesture { attachments.removeAll { $0.url == a.url } }
+                        .onTapGesture { attachments = [] }
+                        .accessibilityLabel("\(attachments.count) attached, tap to remove")
                     }
-                    if uploading {
+                    if let u = uploading {
                         ProgressView().controlSize(.small)
-                        Text("uploading…").font(.small).foregroundStyle(theme.muted)
+                        Text(u.of == 1 ? "uploading…" : "uploading \(u.done + 1) of \(u.of)…")
+                            .font(.small).foregroundStyle(theme.muted)
                     }
                 }
                 .padding(.horizontal, 6)
@@ -86,7 +90,7 @@ struct ComposeBar: View {
                     .accessibilityLabel("Attach")
                 }
                 ComposeField(text: text, focused: $focused, lines: 6) { data, type in
-                    Task { prepare(await PendingUpload.make(data, type)) }
+                    Task { prepare([await PendingUpload.make(data, type)]) }
                 }
                 .overlay(alignment: .topLeading) {
                     if text.wrappedValue.isEmpty {
@@ -120,12 +124,17 @@ struct ComposeBar: View {
         // Tab moves from the key row land here with the keyboard still up.
         .onAppear { claimFocus() }
         .onChange(of: model.focusKey) { _, _ in claimFocus() }
-        .onChange(of: picked) { _, item in
-            guard let item else { return }
-            picked = nil
-            Task { prepare(await PendingUpload.load(item)) }
+        .onChange(of: picked) { _, items in
+            guard !items.isEmpty else { return }
+            picked = []
+            Task {
+                var read: [PendingUpload?] = []
+                for item in items { read.append(await PendingUpload.load(item)) }
+                prepare(read)
+            }
         }
-        .photosPicker(isPresented: $choosingPhoto, selection: $picked, matching: .images)
+        .photosPicker(isPresented: $choosingPhoto, selection: $picked, maxSelectionCount: 20,
+                      selectionBehavior: .ordered, matching: .images)
         .alert("Request secret", isPresented: $asking) {
             TextField("what it's for", text: $askLabel)
             Button("Ask") {
@@ -135,10 +144,11 @@ struct ComposeBar: View {
         } message: {
             Text("Posts a request here. Whoever answers seals the secret to a key only this phone holds.")
         }
-        .sheet(item: $pending) { p in
-            UploadSheet(upload: p, host: model.relayHost) { yes in
+        .sheet(item: $pending) { b in
+            UploadSheet(upload: b.items[0], host: model.relayHost, count: b.items.count,
+                        bytes: b.items.reduce(0) { $0 + $1.data.count }) { yes in
                 pending = nil
-                if yes { upload(p) }
+                if yes { upload(b.items) }
             }
             .presentationDetents([.height(360)])
             .modifier(Themed())
@@ -295,30 +305,40 @@ struct ComposeBar: View {
         }
     }
 
-    /// Ask about a prepared image, or say why there's nothing to ask about.
-    private func prepare(_ p: PendingUpload?) {
-        if let p {
-            pending = p
-        } else {
-            model.say("couldn't read that image")
+    /// Ask about the images that could be read, and say how many couldn't.
+    private func prepare(_ read: [PendingUpload?]) {
+        let ok = read.compactMap { $0 }
+        let bad = read.count - ok.count
+        if bad > 0 {
+            model.say(read.count == 1 ? "couldn't read that image" : "couldn't read \(bad) of \(read.count) images")
         }
+        if !ok.isEmpty { pending = PendingBatch(items: ok) }
     }
 
-    private func upload(_ p: PendingUpload) {
-        uploading = true
+    /// One after another; a failure is said and the rest still go up.
+    private func upload(_ items: [PendingUpload]) {
+        uploading = (0, items.count)
         Task {
-            do {
-                let a = try await client.upload(bytes: p.data, mime: p.mime)
-                attachments.append(a)
-                focused = true
-            } catch let BuzzError.Failed(message) {
-                model.say("upload failed: \(message)")
-            } catch {
-                model.say("upload failed: \(error.localizedDescription)")
+            for (i, p) in items.enumerated() {
+                uploading = (i, items.count)
+                do {
+                    attachments.append(try await client.upload(bytes: p.data, mime: p.mime))
+                } catch let BuzzError.Failed(message) {
+                    model.say("upload failed: \(message)")
+                } catch {
+                    model.say("upload failed: \(error.localizedDescription)")
+                }
             }
-            uploading = false
+            uploading = nil
+            focused = true
         }
     }
+}
+
+/// Photos picked together, read and ready, waiting for one yes.
+struct PendingBatch: Identifiable {
+    let id = UUID()
+    let items: [PendingUpload]
 }
 
 /// A picked photo, read and ready, waiting for a yes.
@@ -357,6 +377,9 @@ struct UploadSheet: View {
     var action = "Upload"
     var detail: String?
     var footer = "Nothing uploads until you say yes."
+    /// A batch shows its first photo and the batch's count and size.
+    var count = 1
+    var bytes: Int?
     let done: (Bool) -> Void
     @Environment(\.theme) private var theme
 
@@ -371,7 +394,7 @@ struct UploadSheet: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(upload.name) · \(ByteCountFormatter.string(fromByteCount: Int64(upload.data.count), countStyle: .file))")
+                    Text("\(count == 1 ? upload.name : "\(count) photos") · \(ByteCountFormatter.string(fromByteCount: Int64(bytes ?? upload.data.count), countStyle: .file))")
                         .font(.button)
                         .foregroundStyle(theme.text)
                     Text(detail ?? "uploads to \(host.replacingOccurrences(of: "https://", with: ""))/upload")
