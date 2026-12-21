@@ -1655,7 +1655,7 @@ fn draw_status(f: &mut Frame, app: &mut App, row: Rect, channel: &str, hint: boo
     if sum.is_empty() {
         let mut spans = vec![Span::raw(" ")];
         flag(&mut spans);
-        if hint {
+        if hint && flags > 0 {
             spans.push(Span::styled("  need you · ! next", theme::faint()));
         }
         f.render_widget(Paragraph::new(Line::from(spans)), row);

@@ -2,7 +2,7 @@
 //! only (messages, profiles, checklist records), so both apps show the same
 //! rows and nothing is a local flag.
 //!
-//! Needs an answer: open asks, a contested channel whose lists run, and
+//! Needs an answer: open asks (an fyi one is listed but waits on nobody, `Reason::waits`), a contested channel whose lists run, and
 //! people's @mentions and DMs he hasn't answered. Bots' @mentions don't
 //! count, and the watcher's state is no row of its own: a channel waits on
 //! him through an ask (aei stall-judge, 2026-12-11). A message row clears

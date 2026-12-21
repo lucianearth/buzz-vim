@@ -66,7 +66,7 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
   their creators, and no list until he does
 - `C` opens on the "waiting on you" queue: every row that needs you (open asks first, the ask manager's
   conversation asks among them, then contested lists and people's mentions and DMs), each with its channel,
-  who, when, the one-liner and its thread's last 3 messages; an ask shows its choices, and a digit reacts
+  who, when, the one-liner and its thread's last 3 messages (an fyi ask is listed last and not counted); an ask shows its choices, and a digit reacts
   with one. `⏎` opens the row's thread at its message with the reply box open; `Esc` (twice once you've
   typed) comes back to the queue. `c` flips to the cockpit and back.
 - The cockpit (`C` then `c`): the private #control channel's notes (`buzz control publish`, one per topic, day
@@ -111,7 +111,7 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
 
 The iPhone app (`ios/`, on the same core through `ffi/`) shows each channel's mode in its tab chip the way
 the terminal does: 🧠 ideating, 🚀 running, nothing when off, flashing to 🚩 when the channel needs you or to
-📣 for a person's @mention or DM (🚩 outranks 📣; off channels and DMs hold a steady 📣); an open ask flags its
+📣 for a person's @mention or DM (🚩 outranks 📣; off channels and DMs hold a steady 📣); an open ask above fyi flags its
 source channel's chip until it closes. Running chips show
 no unread count. Tab 0 is gone: every channel's status line carries ⚑ N, the number of flagged tabs, and
 tapping it opens the next flagged one, oldest first and round again, as `!` does. The mode button at the top, beside the online line, is
