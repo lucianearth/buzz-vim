@@ -304,12 +304,17 @@ fn draw_vote(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(a) = app.control_vote.and_then(|i| n.actions.get(i)) else {
         return;
     };
+    // An ask says what it asks: a new one may have slid in under the cursor.
+    let what = n.details.as_ref().ok().and_then(|d| d["what"].as_str());
     let lines = vec![
         Line::styled(
             format!("Vote {} {} on this request?", a.name, a.emoji),
             theme::bright(),
         ),
-        Line::raw(""),
+        Line::styled(
+            clip(&crate::needs::one_line(what.unwrap_or_default()), 58),
+            theme::text(),
+        ),
         Line::styled(
             format!(
                 "{} › {} {}",

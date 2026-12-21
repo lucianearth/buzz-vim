@@ -8,8 +8,8 @@
 //! `#h`); else a list makes it ideating; else ideating once the
 //! owner has @mentioned a bot there, otherwise off. DMs are always off.
 //!
-//! Needs you (🚩) means exactly: the channel has a row in the "waiting on
-//! you" queue, an open ask from the channel (conversation asks included,
+//! Needs you (🚩) means exactly: the channel has an ask or a contested list
+//! in the "waiting on you" queue, an open ask from the channel (conversation asks included,
 //! the aei ask manager's queue rows) or a contested running list (cd963ee5).
 //! Nothing else raises it: not a bot posting after the owner, not a
 //! finished wrap-up, not the watcher's state. An ask clears by its close

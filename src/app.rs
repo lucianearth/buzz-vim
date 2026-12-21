@@ -3153,6 +3153,10 @@ impl App {
                     if self.control_note.is_some() {
                         let s = self.control_scroll as isize + d;
                         self.control_scroll = s.clamp(0, self.control_max_scroll as isize) as usize;
+                    } else if self.on_queue() {
+                        let last = self.needs.len().saturating_sub(1) as isize;
+                        let c = self.queue_cursor as isize + d.signum();
+                        self.queue_cursor = c.clamp(0, last) as usize;
                     } else {
                         let c = self.control_cursor as isize + d.signum();
                         let n = self.control_rows() as isize;
@@ -3759,6 +3763,15 @@ mod tests {
         assert!(!app.control_view);
         key(&mut app, KeyCode::Char('C'));
         assert!(app.on_queue());
+        // The wheel moves the queue's pick, not the hidden cockpit's.
+        app.needs.push(app.needs[0].clone());
+        app.on_term(TermEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!((app.queue_cursor, app.control_cursor), (1, 0));
     }
 
     #[test]

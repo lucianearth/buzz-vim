@@ -27,7 +27,7 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
 - `j` `k` move, `d` `u` (or PgDn PgUp) a screen down or up, `^d` `^u` half a screen (in the checklist: a page of
   items), `1`–`9` jump to a tab, `H` `L` or `⇥` cycle tabs (round again past the last)
 - Tabs show the channel's mode (🧠 ideating, 🚀 running, nothing when off) and flash to 🚩 when the channel
-  has a row in the "waiting on you" queue (an open ask from it, the ask manager's conversation asks included, or a
+  has an ask or a contested list in the "waiting on you" queue (an open ask from it, the ask manager's conversation asks included, or a
   contested running list; nothing else: not a bot posting after you, not a finished wrap-up, not the watcher's
   state) or to 📣 for a person's @mention or DM. 🚩 outranks 📣. A bot's @mention is plain unread: it counts in
   neither 📣 nor the tab's @N. Off channels and DMs show a steady 📣. Running tabs show no unread count. `!` jumps to the next flagged tab, oldest first. An open ask
