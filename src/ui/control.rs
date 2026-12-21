@@ -519,7 +519,10 @@ fn queue_row(app: &App, r: &crate::needs::Row, picked: bool, w: usize) -> Vec<Li
     for m in r.tail(&app.store, QUEUE_TAIL) {
         let lead = vec![
             Span::styled("     │ ", theme::rule()),
-            Span::styled(format!("{}  ", app.store.name_of(&m.author)), theme::muted()),
+            Span::styled(
+                format!("{}  ", app.store.name_of(&m.author)),
+                theme::muted(),
+            ),
         ];
         let rest = w.saturating_sub(width_of(&lead));
         let mut l = lead;
@@ -1597,6 +1600,7 @@ mod tests {
     fn topics_days_and_a_hooks_note() {
         let (mut app, _) = fixture();
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         assert!(app.control_view);
         let s = screen(&mut app, 120, 40);
         assert!(
@@ -1632,6 +1636,9 @@ mod tests {
         key(&mut app, KeyCode::Esc);
         // Back on the tile it came from.
         assert_eq!(app.control_cursor, 1);
+        // The cockpit's overview goes back to the queue, and the queue out.
+        key(&mut app, KeyCode::Esc);
+        assert!(app.control_view && app.on_queue());
         key(&mut app, KeyCode::Esc);
         assert!(!app.control_view);
     }
@@ -1641,6 +1648,7 @@ mod tests {
         let (mut app, _) = fixture();
         for c in [
             KeyCode::Char('C'),
+            KeyCode::Char('c'),
             KeyCode::Char('j'),
             KeyCode::Enter,
             KeyCode::Enter,
@@ -1668,6 +1676,7 @@ mod tests {
     fn unknown_schema_shows_json_and_a_request_votes() {
         let (mut app, me) = fixture();
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         // The strip's request opens straight onto its note.
         key(&mut app, KeyCode::Enter);
         let s = screen(&mut app, 120, 40);
@@ -1735,6 +1744,7 @@ mod tests {
             ],
         ));
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         // Two requests, then hooks upgrade converge fleet-audit routing.
         key(&mut app, KeyCode::Char('G'));
         key(&mut app, KeyCode::Enter);
@@ -1775,6 +1785,7 @@ mod tests {
         let e = ev(&k, 9, &content, tags, 1_792_600_000);
         app.control.apply(&e);
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         app.control_topic = Some("ask".into());
         app.control_note = Some(e.id.to_hex());
         let s = screen(&mut app, 120, 40);
@@ -1824,7 +1835,12 @@ mod tests {
             &hooks(767000, "ok"),
             vec![],
         ));
-        for c in [KeyCode::Char('C'), KeyCode::Enter, KeyCode::Enter] {
+        for c in [
+            KeyCode::Char('C'),
+            KeyCode::Char('c'),
+            KeyCode::Enter,
+            KeyCode::Enter,
+        ] {
             key(&mut app, c);
         }
         let s = screen(&mut app, 140, 120);
@@ -1883,6 +1899,7 @@ mod tests {
             vec![],
         ));
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         app.on_term(TermEvent::Paste("hello".into()));
         assert_eq!(
             app.mode,
@@ -1911,6 +1928,7 @@ mod tests {
     fn empty_and_loading() {
         let mut app = App::new("me".into(), None);
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         assert!(app.actions.iter().any(|a| matches!(a, Action::LoadControl)));
         assert!(screen(&mut app, 100, 24).contains("loading #control"));
         app.control.loaded = true;
@@ -1952,6 +1970,7 @@ mod tests {
         for (w, per_row) in [(80u16, 3usize), (140, 4)] {
             let (mut app, _) = fixture();
             key(&mut app, KeyCode::Char('C'));
+            key(&mut app, KeyCode::Char('c'));
             let s = screen(&mut app, w, 50);
             for want in [
                 "OPEN REQUESTS 1",
@@ -2017,6 +2036,7 @@ mod tests {
                 .apply(&note(&k, "hooks", "hooks/1", "2026-10-22", &d, vec![]));
             app.control_today = Some("2026-10-22".into());
             key(&mut app, KeyCode::Char('C'));
+            key(&mut app, KeyCode::Char('c'));
             let buf = cells(&mut app, w, 50);
             let fg = |needle: &str| {
                 let (x, y) = find(&buf, needle).unwrap_or_else(|| panic!("{w}: no {needle:?}"));
@@ -2060,6 +2080,7 @@ mod tests {
     fn a_digit_on_the_overview_votes_the_strip_request() {
         let (mut app, _) = fixture();
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         // On a tile: the only open request is the one asked about.
         key(&mut app, KeyCode::Char('j'));
         key(&mut app, KeyCode::Char('1'));
@@ -2087,6 +2108,7 @@ mod tests {
     fn a_second_vote_waits_for_the_relay() {
         let (mut app, _) = fixture();
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         key(&mut app, KeyCode::Char('j'));
         key(&mut app, KeyCode::Char('1'));
         key(&mut app, KeyCode::Char('y'));
@@ -2123,6 +2145,7 @@ mod tests {
         let (mut app, _) = fixture();
         for c in [
             KeyCode::Char('C'),
+            KeyCode::Char('c'),
             KeyCode::Char('j'),
             KeyCode::Enter,
             KeyCode::Enter,
@@ -2192,6 +2215,7 @@ mod tests {
         }
         // flow is the fifth tile, after the four known topics.
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         for _ in 0..4 {
             key(&mut app, KeyCode::Char('j'));
         }
@@ -2269,6 +2293,7 @@ mod tests {
         };
         let (mut app, _) = fixture();
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         for (w, h) in [(80, 40), (140, 45)] {
             std::fs::write(
                 format!("{dir}/control-overview-{w}.txt"),

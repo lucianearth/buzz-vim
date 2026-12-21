@@ -2619,7 +2619,6 @@ impl Engine {
                 saved: &self.modes,
                 rows,
                 is_bot: &is_bot,
-                working: !self.agents.working(&self.store, channel, None).is_empty(),
                 // The phone sends no typing pulses.
                 typed: 0,
             },

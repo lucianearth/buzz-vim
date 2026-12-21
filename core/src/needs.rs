@@ -541,10 +541,28 @@ mod tests {
             thread: Some(rid),
             key: String::new(),
         };
-        let tail: Vec<String> = row.tail(&store, 3).iter().map(|m| one_line(&m.content)).collect();
+        let tail: Vec<String> = row
+            .tail(&store, 3)
+            .iter()
+            .map(|m| one_line(&m.content))
+            .collect();
         assert_eq!(tail, ["m3", "m4", "m5"]);
-        assert!(Row { thread: None, ..row.clone() }.tail(&store, 3).is_empty());
-        assert_eq!(Row { key: "ask:x".into(), ..row }.ask_id(), Some("x"));
+        assert!(
+            Row {
+                thread: None,
+                ..row.clone()
+            }
+            .tail(&store, 3)
+            .is_empty()
+        );
+        assert_eq!(
+            Row {
+                key: "ask:x".into(),
+                ..row
+            }
+            .ask_id(),
+            Some("x")
+        );
     }
 
     #[test]

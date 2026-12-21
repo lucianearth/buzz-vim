@@ -3742,7 +3742,10 @@ mod tests {
         assert_eq!(app.thread_selected.as_deref(), Some("r1"));
         assert_eq!(app.mode, Mode::Insert);
         key(&mut app, KeyCode::Esc);
-        assert!(app.control_view && app.on_queue(), "Esc with nothing written");
+        assert!(
+            app.control_view && app.on_queue(),
+            "Esc with nothing written"
+        );
         assert_eq!(app.thread, None);
         // Something written: Esc leaves the box, a second Esc goes back.
         key(&mut app, KeyCode::Enter);
