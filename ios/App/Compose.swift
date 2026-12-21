@@ -39,7 +39,7 @@ struct ComposeBar: View {
     /// Not while a batch is still going up: the rest would land after the
     /// send and ride along with the next message.
     private var canSend: Bool {
-        uploading == nil && !text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        uploading == nil && (!text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
     }
 
     /// The sticky agents here. A thread nobody has changed yet starts with
