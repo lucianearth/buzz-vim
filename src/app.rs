@@ -350,7 +350,8 @@ pub struct App {
     pub routing_sample: Option<usize>,
     /// Why for the sample, and the step picked in it.
     pub routing_why: Option<usize>,
-    /// The Control view (`C`): #control's notes.
+    /// The Control view (`C`): the waiting-on-you queue, or with `c`
+    /// #control's notes.
     pub control_view: bool,
     /// `C` opens on the "waiting on you" queue (cd963ee5): the needs rows,
     /// each with its thread's last messages; `c` flips to the cockpit.
@@ -844,7 +845,10 @@ impl App {
 
     fn open_control(&mut self) {
         self.control_view = true;
+        // C always opens on the queue, never on a note left open before.
         self.control_queue = true;
+        self.control_note = None;
+        self.control_topic = None;
         self.queue_return = false;
         self.routing_view = false;
         self.agents_view = false;
@@ -965,6 +969,8 @@ impl App {
     /// Keys on the queue. True when the key was its own.
     fn key_queue(&mut self, k: KeyEvent) -> bool {
         let last = self.needs.len().saturating_sub(1);
+        // The rows may have shrunk since the last draw.
+        self.queue_cursor = self.queue_cursor.min(last);
         match k.code {
             KeyCode::Char('C')
             | KeyCode::Char('h')
@@ -1475,6 +1481,8 @@ impl App {
     fn goto(&mut self, j: Jump) {
         self.routing_view = false;
         self.control_view = false;
+        // Elsewhere now: Esc no longer means back to the queue.
+        self.queue_return = false;
         let left = self.current() != Some(j.channel.as_str());
         let i = match self.tabs.iter().position(|t| *t == j.channel) {
             Some(i) => i,
@@ -1748,6 +1756,7 @@ impl App {
         self.thread = None;
         self.thread_selected = None;
         self.focus = Pane::Timeline;
+        self.queue_return = false;
     }
 
     fn thumbs_up(&mut self) {
@@ -2375,7 +2384,7 @@ impl App {
                 }
             }
             KeyCode::Char('r') => self.open_thread(true),
-            KeyCode::Esc if self.queue_return => self.back_to_queue(),
+            KeyCode::Esc if self.queue_return && !self.agents_view => self.back_to_queue(),
             KeyCode::Char('h') | KeyCode::Left | KeyCode::Esc if self.agents_view => {
                 self.agents_view = false;
             }
@@ -3756,6 +3765,22 @@ mod tests {
         assert!(app.control_view && app.on_queue());
         key(&mut app, KeyCode::Esc);
         assert!(!app.control_view, "Esc on the queue closes it");
+        // Out of the thread by h: Esc is the timeline's again, not the queue.
+        key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Char('x'));
+        key(&mut app, KeyCode::Esc);
+        key(&mut app, KeyCode::Char('h'));
+        key(&mut app, KeyCode::Esc);
+        assert!(!app.control_view, "the thread was closed by hand");
+        // A note left open on the cockpit doesn't hide the queue next time.
+        key(&mut app, KeyCode::Char('C'));
+        app.control_queue = false;
+        app.control_note = Some("n".into());
+        key(&mut app, KeyCode::Char('C'));
+        assert!(!app.control_view);
+        key(&mut app, KeyCode::Char('C'));
+        assert!(app.on_queue());
     }
 
     #[test]

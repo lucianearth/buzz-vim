@@ -1,4 +1,5 @@
-//! The Control view (`C`): #control's notes, styled as an ops cockpit
+//! The Control view (`C`): it opens on the "waiting on you" queue
+//! (`draw_queue`, cd963ee5); `c` flips to #control's notes, styled as an ops cockpit
 //! (lucian's pick B, 2026-10-21). The overview is a strip of open requests
 //! with their vote keys, a tile per topic (status color, one-liner,
 //! 14-day sparkline of its key metric) and the newest hooks note's gauges

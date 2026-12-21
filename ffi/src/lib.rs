@@ -111,7 +111,8 @@ pub struct ChannelTab {
     /// `#name` for channels, `@name` for DMs.
     pub label: String,
     pub unread: u32,
-    /// Unread messages that mention us (every unread one, in a DM).
+    /// Unread messages from a person that mention us (in a DM, every one
+    /// from a person); a bot's @mention is plain unread (cd963ee5).
     pub mentions: u32,
     pub is_dm: bool,
     /// The section this tab came from; tabs reorder within their section.

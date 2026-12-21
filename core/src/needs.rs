@@ -79,9 +79,7 @@ impl Row {
             Reason::Ask(l) => l.label().into(),
         }
     }
-}
 
-impl Row {
     /// The #control note behind an ask row (its votes are the ask's
     /// choices).
     pub fn ask_id(&self) -> Option<&str> {
