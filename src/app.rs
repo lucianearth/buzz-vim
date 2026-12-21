@@ -395,6 +395,20 @@ pub struct App {
     pub control_today: Option<String>,
 }
 
+/// Keys the control views (the queue and the cockpit) swallow: writing,
+/// threads and reactions would act on the channel hidden under them.
+fn acts_on_channel(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::Char(
+            'i' | '+' | 'o' | 'O' | 'n' | 'l' | '<' | '>' | '[' | ']' | 's' | 'T' | 'R' | 'd' | 'u'
+        ) | KeyCode::Enter
+            | KeyCode::Right
+            | KeyCode::PageDown
+            | KeyCode::PageUp
+    )
+}
+
 impl App {
     pub fn new(me: String, picker: Option<Picker>) -> Self {
         App {
@@ -1008,23 +1022,7 @@ impl App {
                     None => self.say("not an ask: ⏎ opens it to answer"),
                 }
             }
-            // As on the cockpit: these would act on the channel under it.
-            KeyCode::Char('i')
-            | KeyCode::Char('+')
-            | KeyCode::Char('o')
-            | KeyCode::Char('O')
-            | KeyCode::Char('n')
-            | KeyCode::Char('<')
-            | KeyCode::Char('>')
-            | KeyCode::Char('[')
-            | KeyCode::Char(']')
-            | KeyCode::Char('s')
-            | KeyCode::Char('T')
-            | KeyCode::Char('R')
-            | KeyCode::Char('d')
-            | KeyCode::Char('u')
-            | KeyCode::PageDown
-            | KeyCode::PageUp => {}
+            code if acts_on_channel(code) => {}
             _ => return false,
         }
         true
@@ -1203,27 +1201,7 @@ impl App {
             KeyCode::Char('h') | KeyCode::Left | KeyCode::Esc | KeyCode::Backspace => {
                 self.control_back()
             }
-            // Writing, threads and reactions would act on the channel
-            // hidden under the view.
-            KeyCode::Char('i')
-            | KeyCode::Char('+')
-            | KeyCode::Char('o')
-            | KeyCode::Char('O')
-            | KeyCode::Char('n')
-            | KeyCode::Char('l')
-            | KeyCode::Enter
-            | KeyCode::Right
-            | KeyCode::Char('<')
-            | KeyCode::Char('>')
-            | KeyCode::Char('[')
-            | KeyCode::Char(']')
-            | KeyCode::Char('s')
-            | KeyCode::Char('T')
-            | KeyCode::Char('R')
-            | KeyCode::Char('d')
-            | KeyCode::Char('u')
-            | KeyCode::PageDown
-            | KeyCode::PageUp => {}
+            code if acts_on_channel(code) => {}
             _ => return false,
         }
         true
