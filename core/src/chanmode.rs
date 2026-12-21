@@ -8,14 +8,14 @@
 //! `#h`); else a list makes it ideating; else ideating once the
 //! owner has @mentioned a bot there, otherwise off. DMs are always off.
 //!
-//! Needs you: an open ask from the channel (tab 0's ask rows), a contested
-//! running list, a wrap-up that just finished, or, ideating, a bot posted
-//! after the owner and no agent is working there. The watcher's state alone
-//! flags nothing: a channel waits on him through an ask. A person's mention
-//! or DM is 📣; 🚩 outranks it. Both clear once the owner posts (or types)
-//! there, except an ask, which clears by its close rule, and a contested
-//! row, which clears when he picks a driver. Off channels and DMs keep 📣
-//! and those two.
+//! Needs you (🚩) means exactly: the channel has a row in the "waiting on
+//! you" queue, an open ask from the channel (conversation asks included,
+//! the aei ask manager's queue rows) or a contested running list (cd963ee5).
+//! Nothing else raises it: not a bot posting after the owner, not a
+//! finished wrap-up, not the watcher's state. An ask clears by its close
+//! rule, a contested row when he picks a driver. A person's mention or DM
+//! is 📣 (🚩 outranks it); it clears once the owner posts (or types) there.
+//! Bold, dot and count stay plain unread.
 
 use std::collections::HashMap;
 
@@ -372,39 +372,8 @@ pub struct World<'a> {
     /// The needs rows (`needs::rows`).
     pub rows: &'a [Row],
     pub is_bot: &'a dyn Fn(&str) -> bool,
-    /// An agent is working in the channel (the tab's spinner).
-    pub working: bool,
     /// When the owner last typed there (0: not known).
     pub typed: u64,
-    /// Now (secs): a bot's typing pulse this recent is working too.
-    pub now: u64,
-}
-
-/// How long a bot's typing pulse counts as working: the watcher's idle
-/// window (aei stall-judge IDLE_SECONDS).
-pub const TYPING_IDLE: u64 = 210;
-
-/// A bot, anyone's, sent a typing pulse in `channel` within [`TYPING_IDLE`].
-pub fn bot_typing(store: &Store, channel: &str, is_bot: impl Fn(&str) -> bool, now: u64) -> bool {
-    store.channels.get(channel).is_some_and(|c| {
-        c.typing
-            .iter()
-            .any(|(pk, at)| *at + TYPING_IDLE > now && is_bot(pk))
-    })
-}
-
-/// The wrap-up just finished: the list is back to ideating with its
-/// standing last item done. When it was ticked.
-pub fn wrap_up_done(lists: &Checklists, channel: &str) -> Option<u64> {
-    if lists.header(channel)?.mode != Mode::Ideating {
-        return None;
-    }
-    lists
-        .items(channel)
-        .into_iter()
-        .find(|i| i.standing.as_deref() == Some("last"))
-        .filter(|i| i.status == crate::checklist::Status::Done)?
-        .done_at
 }
 
 /// One channel's tab.
@@ -428,50 +397,19 @@ pub fn tab(w: &World, channel: &str) -> Tab {
         .max()
         .unwrap_or(0)
         .max(w.typed);
-    let mut flags: Vec<(Flag, u64)> = w
+    let flags: Vec<(Flag, u64)> = w
         .rows
         .iter()
         .filter(|r| r.channel == channel)
         .filter_map(|r| match r.reason {
             // 📣 clears once he has been back to the channel.
             Reason::Mention | Reason::Dm => (r.at > back).then_some((Flag::Mention, r.at)),
-            // A contested row stays until he picks a driver, and an ask
-            // (its row sits in its source channel) until its close rule
-            // closes it.
+            // A queue row: an ask (its row sits in its source channel) stays
+            // until its close rule closes it, a contested list until he
+            // picks a driver, whatever the mode.
             Reason::Contested(_) | Reason::Ask(_) => Some((Flag::NeedsYou, r.at)),
         })
         .collect();
-    if let Some(at) = wrap_up_done(w.lists, channel).filter(|at| *at > back) {
-        flags.push((Flag::NeedsYou, at));
-    }
-    let working = w.working || bot_typing(w.store, channel, w.is_bot, w.now);
-    if mode == ChanMode::Ideating && !working {
-        let bot_last = ch
-            .into_iter()
-            .flat_map(|c| c.messages.values())
-            .filter(|m| !m.deleted && !m.system && m.created_at > back && (w.is_bot)(&m.author))
-            .map(|m| m.created_at)
-            .min();
-        // Only once he has spoken here: a bot alone in a channel isn't a turn.
-        if let Some(at) = bot_last.filter(|_| back > 0) {
-            flags.push((Flag::NeedsYou, at));
-        }
-    }
-    if mode == ChanMode::Off {
-        flags.retain(|(f, _)| *f == Flag::Mention);
-        // A contested channel has no header, so it can read Off; its 🚩
-        // stays until he picks a driver. An ask's source channel may have
-        // no list: an open ask's 🚩 stays.
-        flags.extend(
-            w.rows
-                .iter()
-                .filter(|r| {
-                    r.channel == channel
-                        && matches!(r.reason, Reason::Contested(_) | Reason::Ask(_))
-                })
-                .map(|r| (Flag::NeedsYou, r.at)),
-        );
-    }
     // The strongest flag, since its oldest cause.
     let flag = flags
         .iter()
@@ -513,7 +451,6 @@ mod tests {
         human: Keys,
         bot: Keys,
         watcher: Keys,
-        working: bool,
         control: crate::control::Board,
     }
 
@@ -559,7 +496,6 @@ mod tests {
                 human,
                 bot,
                 watcher,
-                working: false,
                 control: crate::control::Board::default(),
             }
         }
@@ -631,9 +567,7 @@ mod tests {
                     saved: &self.saved,
                     rows: &rows,
                     is_bot: &is_bot,
-                    working: self.working,
                     typed: 0,
-                    now: NOW,
                 },
                 ch,
             )
@@ -670,50 +604,24 @@ mod tests {
     }
 
     #[test]
-    fn ideating_flags_when_a_bot_spoke_last_and_nobody_works() {
+    fn a_bot_speaking_after_him_is_no_flag_in_any_mode() {
+        // cd963ee5: 🚩 is a queue row; the aei ask manager judges whether a
+        // bot's message needs him and raises a conversation ask if so.
         let mut t = T::new();
         let (op, bot) = (t.op.clone(), t.bot.clone());
         t.post(&op, CH, Some(&bot), NOW - 100);
-        assert_eq!(t.tab(CH).flag, None);
+        assert_eq!(t.tab(CH).mode, ChanMode::Ideating);
         t.post(&bot, CH, None, NOW - 90);
-        t.post(&bot, CH, None, NOW - 80);
-        assert_eq!(t.tab(CH).flag, Some((Flag::NeedsYou, NOW - 90)));
-        assert!(t.tab(CH).flashes());
-        assert_eq!(t.tab(CH).icon(true), Some("🚩"));
-        assert_eq!(t.tab(CH).icon(false), Some("🧠"));
-        t.working = true;
         assert_eq!(t.tab(CH).flag, None);
-        t.working = false;
-        t.post(&op, CH, None, NOW - 70);
-        assert_eq!(t.tab(CH).flag, None);
-    }
-
-    #[test]
-    fn another_owners_bot_typing_is_working() {
-        // Review 6877cd69: a bot we don't own mid-turn sends only kind
-        // 20002; within the idle window it holds the 🚩 back.
-        let mut t = T::new();
-        let (op, bot) = (t.op.clone(), t.bot.clone());
-        t.post(&op, CH, Some(&bot), NOW - 300);
-        t.post(&bot, CH, None, NOW - 290);
-        assert_eq!(t.tab(CH).flag, Some((Flag::NeedsYou, NOW - 290)));
-        let pulse = |at| sign(&bot, crate::model::typing(CH, None), at);
-        t.store.apply(&pulse(NOW - TYPING_IDLE - 1));
-        assert!(t.tab(CH).flag.is_some(), "too old");
-        t.store.apply(&pulse(NOW - 10));
-        assert_eq!(t.tab(CH).flag, None);
-        // A person typing is not a bot working.
-        let h = t.human.clone();
-        t.store.channel_mut(CH).typing.clear();
-        t.store
-            .apply(&sign(&h, crate::model::typing(CH, None), NOW - 5));
-        assert!(t.tab(CH).flag.is_some());
+        t.list("running", NOW - 80);
+        t.post(&bot, CH, Some(&op), NOW - 70);
+        assert_eq!(t.tab(CH).flag, None, "a bot's @mention is no row either");
     }
 
     #[test]
     fn mentions_flash_a_megaphone_and_hold_it_steady_when_off() {
         let mut t = T::new();
-        let (op, bot, human) = (t.op.clone(), t.bot.clone(), t.human.clone());
+        let (op, human) = (t.op.clone(), t.human.clone());
         t.post(&human, CH, Some(&op), NOW - 50);
         let off = t.tab(CH);
         assert_eq!(
@@ -724,18 +632,15 @@ mod tests {
         assert_eq!((off.icon(true), off.icon(false)), (Some("📣"), Some("📣")));
         t.post(&human, DM, None, NOW - 40);
         assert_eq!(t.tab(DM).flag, Some((Flag::Mention, NOW - 40)));
-        // 🚩 outranks 📣.
-        t.post(&op, CH, Some(&bot), NOW - 60);
-        t.post(&bot, CH, None, NOW - 30);
-        assert_eq!(t.tab(CH).flag, Some((Flag::NeedsYou, NOW - 30)));
         t.post(&op, CH, None, NOW - 20);
         assert_eq!(t.tab(CH).flag, None);
     }
 
-    /// Running, the watcher's stall alone flags nothing (2026-12-11): an
-    /// open ask from the channel does, as a finished wrap-up does.
+    /// Running, the watcher's stall alone flags nothing (2026-12-11), nor
+    /// does a finished wrap-up (done is never a queue row, cd963ee5): an
+    /// open ask from the channel does, and 🚩 outranks 📣.
     #[test]
-    fn running_flags_on_an_ask_and_on_a_finished_wrap_up() {
+    fn running_flags_on_an_ask_only() {
         let mut t = T::new();
         let (op, w, bot) = (t.op.clone(), t.watcher.clone(), t.bot.clone());
         t.post(&op, CH, None, NOW - 200);
@@ -781,6 +686,11 @@ mod tests {
         assert!(t.control.apply(&ask));
         t.post(&op, CH, None, NOW - 85);
         assert_eq!(t.tab(CH).flag, Some((Flag::NeedsYou, NOW - 90)));
+        // 🚩 outranks 📣.
+        let h = t.human.clone();
+        t.post(&h, CH, Some(&op), NOW - 84);
+        assert_eq!(t.tab(CH).flag, Some((Flag::NeedsYou, NOW - 90)));
+        t.post(&op, CH, None, NOW - 82);
         assert_eq!(t.tab(&ctl).flag, None);
         let close = sign(
             &bot,
@@ -797,19 +707,14 @@ mod tests {
         assert!(t.control.apply(&close));
         assert_eq!(t.tab(CH).flag, None);
         t.wrap_up("done", NOW - 60);
-        assert_eq!(wrap_up_done(&t.lists, CH), None, "still running");
         t.list("ideating", NOW - 59);
-        assert_eq!(wrap_up_done(&t.lists, CH), Some(NOW - 60));
-        let tab = t.tab(CH);
         assert_eq!(
-            tab,
+            t.tab(CH),
             Tab {
                 mode: ChanMode::Ideating,
-                flag: Some((Flag::NeedsYou, NOW - 60))
+                flag: None
             }
         );
-        t.post(&op, CH, None, NOW - 10);
-        assert_eq!(t.tab(CH).flag, None);
     }
 
     #[test]

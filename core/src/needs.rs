@@ -81,6 +81,30 @@ impl Row {
     }
 }
 
+impl Row {
+    /// The #control note behind an ask row (its votes are the ask's
+    /// choices).
+    pub fn ask_id(&self) -> Option<&str> {
+        self.key.strip_prefix("ask:")
+    }
+
+    /// The newest `n` messages we hold of the row's thread (its root and
+    /// replies), oldest first: the queue's context lines. None for a row
+    /// with no thread (a contested list).
+    pub fn tail<'a>(&self, store: &'a Store, n: usize) -> Vec<&'a Message> {
+        let (Some(t), Some(ch)) = (&self.thread, store.channels.get(&self.channel)) else {
+            return vec![];
+        };
+        let mut ms: Vec<&Message> = ch
+            .messages
+            .values()
+            .filter(|m| !m.deleted && !m.system && (m.id == *t || m.root.as_deref() == Some(t)))
+            .collect();
+        ms.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        ms.split_off(ms.len().saturating_sub(n))
+    }
+}
+
 impl Reason {
     /// An open ask's level; None for every other row.
     pub fn ask_level(&self) -> Option<AskLevel> {
@@ -482,6 +506,45 @@ mod tests {
 
     fn keys(rows: &[Row]) -> Vec<String> {
         rows.iter().map(Row::label).collect()
+    }
+
+    #[test]
+    fn a_rows_tail_is_its_threads_newest_messages_oldest_first() {
+        use nostr::{EventBuilder, Keys, Kind, Tag};
+        let k = Keys::generate();
+        let mut store = Store::new("me".into());
+        let at = |n: u64, root: Option<&str>| {
+            let mut tags = vec![Tag::parse(["h", "c"]).unwrap()];
+            if let Some(r) = root {
+                tags.push(Tag::parse(["e", r, "", "root"]).unwrap());
+            }
+            EventBuilder::new(Kind::Custom(9), format!("m{n}\nmore"))
+                .tags(tags)
+                .custom_created_at(nostr::Timestamp::from(n))
+                .sign_with_keys(&k)
+                .unwrap()
+        };
+        let root = at(1, None);
+        let rid = root.id.to_hex();
+        store.apply(&root);
+        for n in 2..=5 {
+            store.apply(&at(n, Some(&rid)));
+        }
+        store.apply(&at(6, None));
+        let row = Row {
+            reason: Reason::Mention,
+            channel: "c".into(),
+            who: String::new(),
+            text: String::new(),
+            at: 1,
+            message: None,
+            thread: Some(rid),
+            key: String::new(),
+        };
+        let tail: Vec<String> = row.tail(&store, 3).iter().map(|m| one_line(&m.content)).collect();
+        assert_eq!(tail, ["m3", "m4", "m5"]);
+        assert!(Row { thread: None, ..row.clone() }.tail(&store, 3).is_empty());
+        assert_eq!(Row { key: "ask:x".into(), ..row }.ask_id(), Some("x"));
     }
 
     #[test]

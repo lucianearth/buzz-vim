@@ -352,6 +352,13 @@ pub struct App {
     pub routing_why: Option<usize>,
     /// The Control view (`C`): #control's notes.
     pub control_view: bool,
+    /// `C` opens on the "waiting on you" queue (cd963ee5): the needs rows,
+    /// each with its thread's last messages; `c` flips to the cockpit.
+    pub control_queue: bool,
+    /// The queue row picked.
+    pub queue_cursor: usize,
+    /// A thread opened from the queue: Esc goes back to it.
+    pub queue_return: bool,
     pub control: Board,
     /// The topic open (the day list), and the note open in it.
     pub control_topic: Option<String>,
@@ -477,6 +484,9 @@ impl App {
             routing_sample: None,
             routing_why: None,
             control_view: false,
+            control_queue: true,
+            queue_cursor: 0,
+            queue_return: false,
             control: Board::new(crate::control::DEFAULT_CHANNEL),
             control_topic: None,
             control_note: None,
@@ -722,6 +732,7 @@ impl App {
     fn switch_tab(&mut self, i: usize) {
         self.routing_view = false;
         self.control_view = false;
+        self.queue_return = false;
         if i < self.tabs.len() && i != self.active {
             self.active = i;
             self.thread = None;
@@ -773,9 +784,7 @@ impl App {
                 saved: &self.modes,
                 rows,
                 is_bot: &is_bot,
-                working: !self.agents.working(&self.store, channel, None).is_empty(),
                 typed: self.typed.get(channel).copied().unwrap_or(0),
-                now: crate::sync::now(),
             },
             channel,
         )
@@ -835,6 +844,8 @@ impl App {
 
     fn open_control(&mut self) {
         self.control_view = true;
+        self.control_queue = true;
+        self.queue_return = false;
         self.routing_view = false;
         self.agents_view = false;
         self.checklist_view = false;
@@ -921,7 +932,96 @@ impl App {
             self.control_cursor = reqs.len() + tiles.iter().position(|r| *r == t).unwrap_or(0);
             return;
         }
-        self.control_view = false;
+        // The cockpit's overview goes back to the queue.
+        self.control_queue = true;
+    }
+
+    /// The queue is on screen (not the cockpit, a topic or a note).
+    pub fn on_queue(&self) -> bool {
+        self.control_queue && self.control_note.is_none() && self.control_topic.is_none()
+    }
+
+    /// ⏎ on a queue row: its thread at its message, the reply box open;
+    /// Esc comes back.
+    fn queue_open(&mut self) {
+        let Some(r) = self.needs.get(self.queue_cursor).cloned() else {
+            return;
+        };
+        self.follow(&r.link());
+        if self.control_view {
+            return;
+        }
+        self.queue_return = true;
+        self.enter_insert();
+    }
+
+    fn back_to_queue(&mut self) {
+        if self.thread.is_some() {
+            self.close_thread();
+        }
+        self.open_control();
+    }
+
+    /// Keys on the queue. True when the key was its own.
+    fn key_queue(&mut self, k: KeyEvent) -> bool {
+        let last = self.needs.len().saturating_sub(1);
+        match k.code {
+            KeyCode::Char('C')
+            | KeyCode::Char('h')
+            | KeyCode::Left
+            | KeyCode::Esc
+            | KeyCode::Backspace => self.control_view = false,
+            KeyCode::Char('c') => {
+                self.control_queue = false;
+                self.control_cursor = 0;
+            }
+            KeyCode::Char('r') => {
+                self.actions.push(Action::LoadControl);
+                self.say("reloading #control");
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.queue_cursor = (self.queue_cursor + 1).min(last)
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.queue_cursor = self.queue_cursor.saturating_sub(1)
+            }
+            KeyCode::Char('g') | KeyCode::Home => self.queue_cursor = 0,
+            KeyCode::Char('G') | KeyCode::End => self.queue_cursor = last,
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.queue_open(),
+            // A digit reacts to an ask row with that choice; with no rows it
+            // leaves for the tab, as elsewhere.
+            KeyCode::Char(c @ '1'..='9') => {
+                if self.needs.is_empty() {
+                    return false;
+                }
+                match self.needs.get(self.queue_cursor).and_then(|r| r.ask_id()) {
+                    Some(id) => {
+                        let id = id.to_string();
+                        self.ask_vote(&id, c as usize - '1' as usize)
+                    }
+                    None => self.say("not an ask: ⏎ opens it to answer"),
+                }
+            }
+            // As on the cockpit: these would act on the channel under it.
+            KeyCode::Char('i')
+            | KeyCode::Char('+')
+            | KeyCode::Char('o')
+            | KeyCode::Char('O')
+            | KeyCode::Char('n')
+            | KeyCode::Char('<')
+            | KeyCode::Char('>')
+            | KeyCode::Char('[')
+            | KeyCode::Char(']')
+            | KeyCode::Char('s')
+            | KeyCode::Char('T')
+            | KeyCode::Char('R')
+            | KeyCode::Char('d')
+            | KeyCode::Char('u')
+            | KeyCode::PageDown
+            | KeyCode::PageUp => {}
+            _ => return false,
+        }
+        true
     }
 
     /// The request a vote is asked about.
@@ -1025,10 +1125,17 @@ impl App {
 
     /// Keys on the Control view. True when the key was its own.
     fn key_control(&mut self, k: KeyEvent) -> bool {
+        if self.on_queue() {
+            return self.key_queue(k);
+        }
         let on_note = self.control_note.is_some();
         let page = self.page.max(1);
         match k.code {
             KeyCode::Char('C') => self.control_view = false,
+            // The cockpit is one key from the queue, both ways.
+            KeyCode::Char('c') if self.control_note.is_none() && self.control_topic.is_none() => {
+                self.control_queue = true
+            }
             KeyCode::Char('r') => {
                 self.actions.push(Action::LoadControl);
                 self.say("reloading #control");
@@ -2095,6 +2202,10 @@ impl App {
                     self.draft_mut().clear();
                 }
                 self.mode = Mode::Normal;
+                // Opened from the queue with nothing written: straight back.
+                if self.queue_return && self.draft_ref().text.is_empty() {
+                    self.back_to_queue();
+                }
             }
             KeyCode::Tab if !cands.is_empty() => {
                 self.accept_mention();
@@ -2264,6 +2375,7 @@ impl App {
                 }
             }
             KeyCode::Char('r') => self.open_thread(true),
+            KeyCode::Esc if self.queue_return => self.back_to_queue(),
             KeyCode::Char('h') | KeyCode::Left | KeyCode::Esc if self.agents_view => {
                 self.agents_view = false;
             }
@@ -3591,6 +3703,56 @@ mod tests {
         app.on_key(KeyEvent::from(KeyCode::Char('g')));
         assert_eq!(app.selected.get("a").map(String::as_str), Some("m1"));
         assert_eq!(app.peek, Some(("m1".into(), 0)));
+    }
+
+    /// cd963ee5: `C` opens on the queue; `c` flips to the cockpit and
+    /// back; ⏎ opens the row's thread at its message with the reply box
+    /// open, and Esc comes back to the queue.
+    #[test]
+    fn c_opens_the_queue_and_enter_answers_a_row() {
+        use crate::needs::{Reason, Row};
+        let mut app = App::new("me".into(), None);
+        app.tabs = vec!["a".into()];
+        app.store.channel_mut("a").timeline = vec!["m1".into()];
+        app.needs = vec![Row {
+            reason: Reason::Mention,
+            channel: "a".into(),
+            who: "bot".into(),
+            text: "pick one".into(),
+            at: 1,
+            message: Some("r1".into()),
+            thread: Some("m1".into()),
+            key: "msg:r1".into(),
+        }];
+        let key = |app: &mut App, c: KeyCode| app.on_key(KeyEvent::from(c));
+        key(&mut app, KeyCode::Char('C'));
+        assert!(app.control_view && app.on_queue());
+        key(&mut app, KeyCode::Char('c'));
+        assert!(app.control_view && !app.on_queue(), "the cockpit");
+        key(&mut app, KeyCode::Esc);
+        assert!(app.control_view && app.on_queue(), "back from the cockpit");
+        key(&mut app, KeyCode::Char('c'));
+        key(&mut app, KeyCode::Char('c'));
+        assert!(app.on_queue());
+        key(&mut app, KeyCode::Char('3'));
+        assert!(app.control_view, "a digit on a row that is no ask stays");
+        key(&mut app, KeyCode::Enter);
+        assert!(!app.control_view);
+        assert_eq!(app.thread, Some(("a".into(), "m1".into())));
+        assert_eq!(app.thread_selected.as_deref(), Some("r1"));
+        assert_eq!(app.mode, Mode::Insert);
+        key(&mut app, KeyCode::Esc);
+        assert!(app.control_view && app.on_queue(), "Esc with nothing written");
+        assert_eq!(app.thread, None);
+        // Something written: Esc leaves the box, a second Esc goes back.
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Char('x'));
+        key(&mut app, KeyCode::Esc);
+        assert!(!app.control_view && app.mode == Mode::Normal);
+        key(&mut app, KeyCode::Esc);
+        assert!(app.control_view && app.on_queue());
+        key(&mut app, KeyCode::Esc);
+        assert!(!app.control_view, "Esc on the queue closes it");
     }
 
     #[test]

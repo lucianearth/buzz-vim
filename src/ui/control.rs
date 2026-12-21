@@ -440,6 +440,9 @@ pub(super) fn draw_control(
     area: Rect,
     images: &mut Vec<(Rect, (String, u16, u16))>,
 ) {
+    if app.on_queue() {
+        return draw_queue(f, app, area);
+    }
     let topic = app.control_topic.clone();
     let note = app.control_open_note().cloned();
     let leaf = match (&topic, &note) {
@@ -470,6 +473,119 @@ pub(super) fn draw_control(
         (Some(t), None) => draw_days(f, app, area, &t),
         (None, None) => draw_overview(f, app, area),
     }
+}
+
+/// Context lines under a queue row: its thread's last messages.
+const QUEUE_TAIL: usize = 3;
+
+/// One queue row's lines: where, who and when, the one-liner; its thread's
+/// last messages; an ask's choices with their keys.
+fn queue_row(app: &App, r: &crate::needs::Row, picked: bool, w: usize) -> Vec<Line<'static>> {
+    use crate::control::{AskLevel, Health};
+    use crate::needs::Reason;
+    let mark = if picked {
+        Span::styled("▌ ", theme::bright())
+    } else {
+        Span::raw("  ")
+    };
+    let channel = app
+        .store
+        .channels
+        .get(&r.channel)
+        .map(super::channel_label)
+        .unwrap_or_else(|| r.channel.chars().take(8).collect());
+    let (kind, style) = match &r.reason {
+        Reason::Ask(AskLevel::Hurting) => ("hurting", Style::new().fg(health_color(Health::Page))),
+        Reason::Ask(AskLevel::Waiting) => ("ask", Style::new().fg(health_color(Health::Warn))),
+        Reason::Ask(AskLevel::Fyi) => ("fyi", theme::muted()),
+        Reason::Contested(_) => ("contested", Style::new().fg(health_color(Health::Warn))),
+        Reason::Mention | Reason::Dm => ("@you", theme::bright()),
+    };
+    let who = if r.who.is_empty() {
+        String::new()
+    } else {
+        app.store.name_of(&r.who)
+    };
+    let age = super::ago(crate::sync::now().saturating_sub(r.at));
+    let mut head = vec![
+        mark,
+        Span::styled(format!("{kind:<9} "), style.add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{channel}  "), theme::bright()),
+        Span::styled(format!("{who} · {age}   "), theme::muted()),
+    ];
+    let rest = w.saturating_sub(width_of(&head));
+    head.push(Span::styled(fit_words(&r.text, rest), theme::text()));
+    let mut out = vec![Line::from(head)];
+    for m in r.tail(&app.store, QUEUE_TAIL) {
+        let lead = vec![
+            Span::styled("     │ ", theme::rule()),
+            Span::styled(format!("{}  ", app.store.name_of(&m.author)), theme::muted()),
+        ];
+        let rest = w.saturating_sub(width_of(&lead));
+        let mut l = lead;
+        l.push(Span::styled(
+            clip(&crate::needs::one_line(&m.content), rest),
+            theme::faint(),
+        ));
+        out.push(Line::from(l));
+    }
+    if let Some(n) = r.ask_id().and_then(|id| app.control.note(id)) {
+        let mut keys = vec![Span::raw("     ")];
+        for (k, a) in n.actions.iter().enumerate() {
+            keys.push(Span::styled(format!(" {} ", k + 1), theme::key()));
+            keys.push(Span::styled(
+                format!(" {} {}  ", a.emoji, a.name),
+                theme::tab_idle(),
+            ));
+        }
+        out.push(Line::from(keys));
+    }
+    out
+}
+
+/// The "waiting on you" queue (cd963ee5): every needs row, asks first,
+/// each with its thread's last messages; what `C` opens on.
+fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
+    let rows = app.needs.clone();
+    app.queue_cursor = app.queue_cursor.min(rows.len().saturating_sub(1));
+    let leaf = format!("waiting on you · {}", rows.len());
+    let keys = "j k  ⏎ open  1-9 react  c cockpit  r reload";
+    let area = breadcrumb(f, app, area, "control", &leaf, Some(keys.to_string()));
+    if rows.is_empty() {
+        return draw_empty(f, app, area, "nothing waits on you");
+    }
+    let body = pad(area);
+    let w = body.width as usize;
+    let blocks: Vec<Vec<Line<'static>>> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| queue_row(app, r, i == app.queue_cursor, w))
+        .collect();
+    // From the first row that still lets the picked one fit.
+    let room = body.height.saturating_sub(2) as usize;
+    let mut first = app.queue_cursor;
+    let mut used = blocks[first].len();
+    while first > 0 && used + 1 + blocks[first - 1].len() <= room {
+        first -= 1;
+        used += 1 + blocks[first].len();
+    }
+    let mut lines = vec![];
+    for b in &blocks[first..] {
+        lines.extend(b.iter().cloned());
+        lines.push(Line::raw(""));
+    }
+    lines.truncate(room);
+    let hurting = rows
+        .iter()
+        .filter(|r| r.reason.ask_level() == Some(crate::control::AskLevel::Hurting))
+        .count();
+    let quiet = if hurting == 0 {
+        "nothing hurting".to_string()
+    } else {
+        format!("{hurting} hurting")
+    };
+    lines.push(Line::styled(format!(" {quiet}"), theme::faint()));
+    Paragraph::new(lines).render(body, f.buffer_mut());
 }
 
 fn list_line(cells: Vec<Span<'static>>, picked: bool) -> Line<'static> {

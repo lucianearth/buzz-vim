@@ -130,7 +130,7 @@ const SCREENS: Section = (
         ("a", "agents", Both),
         ("c", "checklist", Both),
         ("w", "routing", Help),
-        ("C", "control", Help),
+        ("C", "waiting on you (c: cockpit)", Help),
         ("B", "set Claude subscription", Help),
         ("q Q ^q", "ask #quick", Help),
     ],

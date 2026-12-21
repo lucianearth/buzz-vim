@@ -224,6 +224,18 @@ impl Channel {
             .and_then(|m| m.model.as_deref())
     }
 
+    /// The tab's @N: unread messages to us from a person (in a DM every
+    /// one, elsewhere those that mention us). A bot's @mention stays plain
+    /// unread: the "waiting on you" queue says what needs us (cd963ee5).
+    pub fn person_mentions(&self, is_bot: impl Fn(&str) -> bool) -> usize {
+        let person = |id: &String| self.messages.get(id).is_none_or(|m| !is_bot(&m.author));
+        if self.is_dm {
+            self.unread.keys().filter(|id| person(id)).count()
+        } else {
+            self.mentioned.iter().filter(|id| person(id)).count()
+        }
+    }
+
     pub fn reply_count(&self, root: &str) -> usize {
         let loaded = self.replies.get(root).map_or(0, Vec::len);
         self.summary_replies
@@ -830,6 +842,31 @@ mod tests {
             1,
         );
         assert_eq!(Message::from_event(&m).mentions, vec![pk]);
+    }
+
+    #[test]
+    fn a_bots_mention_is_no_at_count() {
+        // cd963ee5: the tab's @N counts people only.
+        let (me, bot, person) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let mut store = Store::new(me.public_key().to_hex());
+        let to_me = me.public_key().to_hex();
+        let mut ids = vec![];
+        for k in [&bot, &person] {
+            let m = ev(k, 9, "hi", vec![vec!["h", "c"], vec!["p", &to_me]], 1);
+            store.apply(&m);
+            ids.push(m.id.to_hex());
+        }
+        let bot_pk = bot.public_key().to_hex();
+        let is_bot = |pk: &str| pk == bot_pk;
+        let ch = store.channel_mut("c");
+        for id in &ids {
+            ch.unread.insert(id.clone(), 1);
+            ch.mentioned.insert(id.clone());
+        }
+        assert_eq!(ch.person_mentions(is_bot), 1);
+        assert_eq!(ch.person_mentions(|_| false), 2);
+        ch.is_dm = true;
+        assert_eq!(ch.person_mentions(is_bot), 1, "a bot's DM is plain unread");
     }
 
     #[test]

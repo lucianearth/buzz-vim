@@ -1629,10 +1629,8 @@ impl Engine {
             flag_since: t.flag.map(|(_, at)| at),
             unread: ch.map_or(0, |c| c.unread.len() as u32),
             mentions: ch.map_or(0, |c| {
-                (if c.is_dm {
-                    c.unread.len()
-                } else {
-                    c.mentioned.len()
+                c.person_mentions(|pk| {
+                    needs::is_bot(&self.store, &self.agents, &self.checklists, pk)
                 }) as u32
             }),
             is_dm: ch.is_some_and(|c| c.is_dm),
@@ -2624,7 +2622,6 @@ impl Engine {
                 working: !self.agents.working(&self.store, channel, None).is_empty(),
                 // The phone sends no typing pulses.
                 typed: 0,
-                now: now(),
             },
             channel,
         )

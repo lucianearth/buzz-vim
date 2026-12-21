@@ -446,13 +446,10 @@ fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
             let running = state.mode == crate::chanmode::ChanMode::Running;
             let ch = ch.filter(|_| !running);
             let unread = ch.map_or(0, |c| c.unread.len());
-            // In a DM every message is to you.
             let mentions = ch.map_or(0, |c| {
-                if c.is_dm {
-                    c.unread.len()
-                } else {
-                    c.mentioned.len()
-                }
+                c.person_mentions(|pk| {
+                    crate::needs::is_bot(&app.store, &app.agents, &app.checklists, pk)
+                })
             });
             // Two fixed cells after the name, unread dot then spinner, so
             // tabs never change width as these come and go; a mention

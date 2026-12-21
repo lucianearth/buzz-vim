@@ -27,9 +27,10 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
 - `j` `k` move, `d` `u` (or PgDn PgUp) a screen down or up, `^d` `^u` half a screen (in the checklist: a page of
   items), `1`–`9` jump to a tab, `H` `L` or `⇥` cycle tabs (round again past the last)
 - Tabs show the channel's mode (🧠 ideating, 🚀 running, nothing when off) and flash to 🚩 when the channel
-  needs you (an open ask from it, or running and the wrap-up just finished; ideating: a bot posted after you and
-  no agent is working; the watcher's state alone flags nothing) or to 📣 for a person's @mention or DM. 🚩 outranks 📣. Off channels and DMs show a
-  steady 📣. Running tabs show no unread count. `!` jumps to the next flagged tab, oldest first. An open ask
+  has a row in the "waiting on you" queue (an open ask from it, the ask manager's conversation asks included, or a
+  contested running list; nothing else: not a bot posting after you, not a finished wrap-up, not the watcher's
+  state) or to 📣 for a person's @mention or DM. 🚩 outranks 📣. A bot's @mention is plain unread: it counts in
+  neither 📣 nor the tab's @N. Off channels and DMs show a steady 📣. Running tabs show no unread count. `!` jumps to the next flagged tab, oldest first. An open ask
   in #control (ask/1) naming you as approver flags its source channel's tab (`details.channel`; a source
   that is no tab of yours flags none) and opens its source thread (`details.link`) until its close rule closes it (your 👍/👎 on it or on the
   watcher's `ask-ping` reply in its thread, your reply in its thread, or a `closed` status reply), and the status line shows the
@@ -63,7 +64,12 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
   waiting on release, with a link to its ping), open / done counts and agent crashes today. A channel
   where two or more lists claim the checklist and the owner hasn't picked a driver shows `contested` with
   their creators, and no list until he does
-- `C` the Control view: the private #control channel's notes (`buzz control publish`, one per topic, day
+- `C` opens on the "waiting on you" queue: every row that needs you (open asks first, the ask manager's
+  conversation asks among them, then contested lists and people's mentions and DMs), each with its channel,
+  who, when, the one-liner and its thread's last 3 messages; an ask shows its choices, and a digit reacts
+  with one. `⏎` opens the row's thread at its message with the reply box open; `Esc` (twice once you've
+  typed) comes back to the queue. `c` flips to the cockpit and back.
+- The cockpit (`C` then `c`): the private #control channel's notes (`buzz control publish`, one per topic, day
   and source; the newest wins (asks excepted: each stays open until its own close rule closes it), a missing
   day is a gap). The overview is an ops cockpit: open requests on
   top with their vote keys (a digit votes the picked request, or the only one), a tile per topic (status
