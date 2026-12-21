@@ -547,12 +547,13 @@ fn queue_row(app: &App, r: &crate::needs::Row, picked: bool, w: usize) -> Vec<Li
     out
 }
 
-/// The "waiting on you" queue (cd963ee5): every needs row, asks first,
-/// each with its thread's last messages; what `C` opens on.
+/// The "waiting on you" queue (cd963ee5): every needs row, asks first (an
+/// fyi one last of them and not counted, it waits on nobody), each with its thread's last messages; what `C` opens on.
 fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
     let rows = app.needs.clone();
     app.queue_cursor = app.queue_cursor.min(rows.len().saturating_sub(1));
-    let leaf = format!("waiting on you · {}", rows.len());
+    let n = rows.iter().filter(|r| r.reason.waits()).count();
+    let leaf = format!("waiting on you · {n}");
     let keys = "j k  ⏎ open  1-9 react  c cockpit  r reload";
     let area = breadcrumb(f, app, area, "control", &leaf, Some(keys.to_string()));
     if rows.is_empty() {

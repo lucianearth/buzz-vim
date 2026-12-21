@@ -11,7 +11,7 @@
 //! Needs you (🚩) means exactly: the channel has an ask or a contested list
 //! in the "waiting on you" queue, an open ask from the channel (conversation asks included,
 //! the aei ask manager's queue rows) or a contested running list (cd963ee5).
-//! Nothing else raises it: not a bot posting after the owner, not a
+//! Nothing else raises it: not an fyi ask, not a bot posting after the owner, not a
 //! finished wrap-up, not the watcher's state. An ask clears by its close
 //! rule, a contested row when he picks a driver. A person's mention or DM
 //! is 📣 (🚩 outranks it); it clears once the owner posts (or types) there.
@@ -407,7 +407,10 @@ pub fn tab(w: &World, channel: &str) -> Tab {
             // A queue row: an ask (its row sits in its source channel) stays
             // until its close rule closes it, a contested list until he
             // picks a driver, whatever the mode.
-            Reason::Contested(_) | Reason::Ask(_) => Some((Flag::NeedsYou, r.at)),
+            // An fyi ask waits on nobody: no flag.
+            Reason::Contested(_) | Reason::Ask(_) => {
+                r.reason.waits().then_some((Flag::NeedsYou, r.at))
+            }
         })
         .collect();
     // The strongest flag, since its oldest cause.
@@ -663,26 +666,32 @@ mod tests {
         assert_eq!(t.tab(CH).flag, None);
         // An ask in #control from this channel: its 🚩 is here, and his
         // post here doesn't clear it.
-        let d = json!({"level": "waiting", "what": "w", "do": "d", "cost": "c",
-            "channel": CH, "link": format!("buzz://message?channel={CH}")});
         let ctl = t.control.channel.clone();
-        let ask = sign(
-            &bot,
-            EventBuilder::new(
-                Kind::Custom(9),
-                format!("ask\n\n{}\n{d}\n```", crate::control::DETAILS_FENCE),
+        let raise = |level: &str, at: u64| {
+            let d = json!({"level": level, "what": "w", "do": "d", "cost": "c",
+                "channel": CH, "link": format!("buzz://message?channel={CH}")});
+            sign(
+                &bot,
+                EventBuilder::new(
+                    Kind::Custom(9),
+                    format!("ask\n\n{}\n{d}\n```", crate::control::DETAILS_FENCE),
+                )
+                .tags(
+                    [
+                        vec!["h".to_string(), ctl.clone()],
+                        vec!["control-topic".into(), "ask".into()],
+                        vec!["control-action".into(), "go".into(), "👍".into()],
+                        vec!["control-approver".into(), pk(&op)],
+                    ]
+                    .map(|t| Tag::parse(t).unwrap()),
+                ),
+                at,
             )
-            .tags(
-                [
-                    vec!["h".to_string(), ctl.clone()],
-                    vec!["control-topic".into(), "ask".into()],
-                    vec!["control-action".into(), "go".into(), "👍".into()],
-                    vec!["control-approver".into(), pk(&op)],
-                ]
-                .map(|t| Tag::parse(t).unwrap()),
-            ),
-            NOW - 90,
-        );
+        };
+        // An fyi ask is a row that waits on nobody: no 🚩 (lucian 9e4b2d64).
+        assert!(t.control.apply(&raise("fyi", NOW - 95)));
+        assert_eq!(t.tab(CH).flag, None);
+        let ask = raise("waiting", NOW - 90);
         assert!(t.control.apply(&ask));
         t.post(&op, CH, None, NOW - 85);
         assert_eq!(t.tab(CH).flag, Some((Flag::NeedsYou, NOW - 90)));

@@ -103,6 +103,12 @@ impl Row {
 }
 
 impl Reason {
+    /// It waits on him: every row but an fyi ask, a reminder that waits on
+    /// nobody (no 🚩, no push, not counted; aei ask-push skips it too).
+    pub fn waits(&self) -> bool {
+        !matches!(self, Reason::Ask(AskLevel::Fyi))
+    }
+
     /// An open ask's level; None for every other row.
     pub fn ask_level(&self) -> Option<AskLevel> {
         match self {

@@ -28,10 +28,10 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
   items), `1`–`9` jump to a tab, `H` `L` or `⇥` cycle tabs (round again past the last)
 - Tabs show the channel's mode (🧠 ideating, 🚀 running, nothing when off) and flash to 🚩 when the channel
   has an ask or a contested list in the "waiting on you" queue (an open ask from it, the ask manager's conversation asks included, or a
-  contested running list; nothing else: not a bot posting after you, not a finished wrap-up, not the watcher's
+  contested running list; nothing else: not an fyi ask (it waits on nobody), not a bot posting after you, not a finished wrap-up, not the watcher's
   state) or to 📣 for a person's @mention or DM. 🚩 outranks 📣. A bot's @mention is plain unread: it counts in
   neither 📣 nor the tab's @N. Off channels and DMs show a steady 📣. Running tabs show no unread count. `!` jumps to the next flagged tab, oldest first. An open ask
-  in #control (ask/1) naming you as approver flags its source channel's tab (`details.channel`; a source
+  above fyi in #control (ask/1) naming you as approver flags its source channel's tab (`details.channel`; a source
   that is no tab of yours flags none) and opens its source thread (`details.link`) until its close rule closes it (your 👍/👎 on it or on the
   watcher's `ask-ping` reply in its thread, your reply in its thread, or a `closed` status reply), and the status line shows the
   highest open one as `ask: hurting` (red), `ask: waiting` (amber) or `ask: fyi`. A note is an ask only when its details are a
