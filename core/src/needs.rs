@@ -93,12 +93,11 @@ impl Row {
         let (Some(t), Some(ch)) = (&self.thread, store.channels.get(&self.channel)) else {
             return vec![];
         };
-        let mut ms: Vec<&Message> = ch
-            .messages
-            .values()
-            .filter(|m| !m.deleted && !m.system && (m.id == *t || m.root.as_deref() == Some(t)))
+        let mut ms: Vec<&Message> = std::iter::once(t)
+            .chain(ch.replies.get(t).into_iter().flatten())
+            .filter_map(|id| ch.messages.get(id))
+            .filter(|m| !m.deleted && !m.system)
             .collect();
-        ms.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
         ms.split_off(ms.len().saturating_sub(n))
     }
 }
