@@ -1,4 +1,5 @@
-//! The Control view (`C`): #control's notes, styled as an ops cockpit
+//! The Control view (`C`): it opens on the "waiting on you" queue
+//! (`draw_queue`, cd963ee5); `c` flips to #control's notes, styled as an ops cockpit
 //! (lucian's pick B, 2026-10-21). The overview is a strip of open requests
 //! with their vote keys, a tile per topic (status color, one-liner,
 //! 14-day sparkline of its key metric) and the newest hooks note's gauges
@@ -440,6 +441,9 @@ pub(super) fn draw_control(
     area: Rect,
     images: &mut Vec<(Rect, (String, u16, u16))>,
 ) {
+    if app.on_queue() {
+        return draw_queue(f, app, area);
+    }
     let topic = app.control_topic.clone();
     let note = app.control_open_note().cloned();
     let leaf = match (&topic, &note) {
@@ -470,6 +474,123 @@ pub(super) fn draw_control(
         (Some(t), None) => draw_days(f, app, area, &t),
         (None, None) => draw_overview(f, app, area),
     }
+}
+
+/// Context lines under a queue row: its thread's last messages.
+const QUEUE_TAIL: usize = 3;
+
+/// One queue row's lines: where, who and when, the one-liner; its thread's
+/// last messages; an ask's choices with their keys.
+fn queue_row(app: &App, r: &crate::needs::Row, picked: bool, w: usize) -> Vec<Line<'static>> {
+    use crate::control::{AskLevel, Health};
+    use crate::needs::Reason;
+    let mark = if picked {
+        Span::styled("▌ ", theme::bright())
+    } else {
+        Span::raw("  ")
+    };
+    let channel = app
+        .store
+        .channels
+        .get(&r.channel)
+        .map(super::channel_label)
+        .unwrap_or_else(|| r.channel.chars().take(8).collect());
+    let (kind, style) = match &r.reason {
+        Reason::Ask(AskLevel::Hurting) => ("hurting", Style::new().fg(health_color(Health::Page))),
+        Reason::Ask(AskLevel::Waiting) => ("ask", Style::new().fg(health_color(Health::Warn))),
+        Reason::Ask(AskLevel::Fyi) => ("fyi", theme::muted()),
+        Reason::Contested(_) => ("contested", Style::new().fg(health_color(Health::Warn))),
+        Reason::Mention | Reason::Dm => ("@you", theme::bright()),
+    };
+    let who = if r.who.is_empty() {
+        String::new()
+    } else {
+        app.store.name_of(&r.who)
+    };
+    let age = super::ago(crate::sync::now().saturating_sub(r.at));
+    let mut head = vec![
+        mark,
+        Span::styled(format!("{kind:<9} "), style.add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{channel}  "), theme::bright()),
+        Span::styled(format!("{who} · {age}   "), theme::muted()),
+    ];
+    let rest = w.saturating_sub(width_of(&head));
+    head.push(Span::styled(fit_words(&r.text, rest), theme::text()));
+    let mut out = vec![Line::from(head)];
+    for m in r.tail(&app.store, QUEUE_TAIL) {
+        let lead = vec![
+            Span::styled("     │ ", theme::rule()),
+            Span::styled(
+                format!("{}  ", app.store.name_of(&m.author)),
+                theme::muted(),
+            ),
+        ];
+        let rest = w.saturating_sub(width_of(&lead));
+        let mut l = lead;
+        l.push(Span::styled(
+            clip(&crate::needs::one_line(&m.content), rest),
+            theme::faint(),
+        ));
+        out.push(Line::from(l));
+    }
+    if let Some(n) = r.ask_id().and_then(|id| app.control.note(id)) {
+        let mut keys = vec![Span::raw("     ")];
+        for (k, a) in n.actions.iter().enumerate() {
+            keys.push(Span::styled(format!(" {} ", k + 1), theme::key()));
+            keys.push(Span::styled(
+                format!(" {} {}  ", a.emoji, a.name),
+                theme::tab_idle(),
+            ));
+        }
+        out.push(Line::from(keys));
+    }
+    out
+}
+
+/// The "waiting on you" queue (cd963ee5): every needs row, asks first (an
+/// fyi one last of them and not counted, it waits on nobody), each with its thread's last messages; what `C` opens on.
+fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
+    let rows = app.needs.clone();
+    app.queue_cursor = app.queue_cursor.min(rows.len().saturating_sub(1));
+    let n = rows.iter().filter(|r| r.reason.waits()).count();
+    let leaf = format!("waiting on you · {n}");
+    let keys = "j k  ⏎ open  1-9 react  c cockpit  r reload";
+    let area = breadcrumb(f, app, area, "control", &leaf, Some(keys.to_string()));
+    if rows.is_empty() {
+        return draw_empty(f, app, area, "nothing waits on you");
+    }
+    let body = pad(area);
+    let w = body.width as usize;
+    let blocks: Vec<Vec<Line<'static>>> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| queue_row(app, r, i == app.queue_cursor, w))
+        .collect();
+    // From the first row that still lets the picked one fit.
+    let room = body.height.saturating_sub(2) as usize;
+    let mut first = app.queue_cursor;
+    let mut used = blocks[first].len();
+    while first > 0 && used + 1 + blocks[first - 1].len() <= room {
+        first -= 1;
+        used += 1 + blocks[first].len();
+    }
+    let mut lines = vec![];
+    for b in &blocks[first..] {
+        lines.extend(b.iter().cloned());
+        lines.push(Line::raw(""));
+    }
+    lines.truncate(room);
+    let hurting = rows
+        .iter()
+        .filter(|r| r.reason.ask_level() == Some(crate::control::AskLevel::Hurting))
+        .count();
+    let quiet = if hurting == 0 {
+        "nothing hurting".to_string()
+    } else {
+        format!("{hurting} hurting")
+    };
+    lines.push(Line::styled(format!(" {quiet}"), theme::faint()));
+    Paragraph::new(lines).render(body, f.buffer_mut());
 }
 
 fn list_line(cells: Vec<Span<'static>>, picked: bool) -> Line<'static> {
@@ -1481,6 +1602,7 @@ mod tests {
     fn topics_days_and_a_hooks_note() {
         let (mut app, _) = fixture();
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         assert!(app.control_view);
         let s = screen(&mut app, 120, 40);
         assert!(
@@ -1516,6 +1638,9 @@ mod tests {
         key(&mut app, KeyCode::Esc);
         // Back on the tile it came from.
         assert_eq!(app.control_cursor, 1);
+        // The cockpit's overview goes back to the queue, and the queue out.
+        key(&mut app, KeyCode::Esc);
+        assert!(app.control_view && app.on_queue());
         key(&mut app, KeyCode::Esc);
         assert!(!app.control_view);
     }
@@ -1525,6 +1650,7 @@ mod tests {
         let (mut app, _) = fixture();
         for c in [
             KeyCode::Char('C'),
+            KeyCode::Char('c'),
             KeyCode::Char('j'),
             KeyCode::Enter,
             KeyCode::Enter,
@@ -1552,6 +1678,7 @@ mod tests {
     fn unknown_schema_shows_json_and_a_request_votes() {
         let (mut app, me) = fixture();
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         // The strip's request opens straight onto its note.
         key(&mut app, KeyCode::Enter);
         let s = screen(&mut app, 120, 40);
@@ -1619,6 +1746,7 @@ mod tests {
             ],
         ));
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         // Two requests, then hooks upgrade converge fleet-audit routing.
         key(&mut app, KeyCode::Char('G'));
         key(&mut app, KeyCode::Enter);
@@ -1659,6 +1787,7 @@ mod tests {
         let e = ev(&k, 9, &content, tags, 1_792_600_000);
         app.control.apply(&e);
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         app.control_topic = Some("ask".into());
         app.control_note = Some(e.id.to_hex());
         let s = screen(&mut app, 120, 40);
@@ -1708,7 +1837,12 @@ mod tests {
             &hooks(767000, "ok"),
             vec![],
         ));
-        for c in [KeyCode::Char('C'), KeyCode::Enter, KeyCode::Enter] {
+        for c in [
+            KeyCode::Char('C'),
+            KeyCode::Char('c'),
+            KeyCode::Enter,
+            KeyCode::Enter,
+        ] {
             key(&mut app, c);
         }
         let s = screen(&mut app, 140, 120);
@@ -1767,6 +1901,7 @@ mod tests {
             vec![],
         ));
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         app.on_term(TermEvent::Paste("hello".into()));
         assert_eq!(
             app.mode,
@@ -1795,6 +1930,7 @@ mod tests {
     fn empty_and_loading() {
         let mut app = App::new("me".into(), None);
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         assert!(app.actions.iter().any(|a| matches!(a, Action::LoadControl)));
         assert!(screen(&mut app, 100, 24).contains("loading #control"));
         app.control.loaded = true;
@@ -1836,6 +1972,7 @@ mod tests {
         for (w, per_row) in [(80u16, 3usize), (140, 4)] {
             let (mut app, _) = fixture();
             key(&mut app, KeyCode::Char('C'));
+            key(&mut app, KeyCode::Char('c'));
             let s = screen(&mut app, w, 50);
             for want in [
                 "OPEN REQUESTS 1",
@@ -1901,6 +2038,7 @@ mod tests {
                 .apply(&note(&k, "hooks", "hooks/1", "2026-10-22", &d, vec![]));
             app.control_today = Some("2026-10-22".into());
             key(&mut app, KeyCode::Char('C'));
+            key(&mut app, KeyCode::Char('c'));
             let buf = cells(&mut app, w, 50);
             let fg = |needle: &str| {
                 let (x, y) = find(&buf, needle).unwrap_or_else(|| panic!("{w}: no {needle:?}"));
@@ -1944,6 +2082,7 @@ mod tests {
     fn a_digit_on_the_overview_votes_the_strip_request() {
         let (mut app, _) = fixture();
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         // On a tile: the only open request is the one asked about.
         key(&mut app, KeyCode::Char('j'));
         key(&mut app, KeyCode::Char('1'));
@@ -1971,6 +2110,7 @@ mod tests {
     fn a_second_vote_waits_for_the_relay() {
         let (mut app, _) = fixture();
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         key(&mut app, KeyCode::Char('j'));
         key(&mut app, KeyCode::Char('1'));
         key(&mut app, KeyCode::Char('y'));
@@ -2007,6 +2147,7 @@ mod tests {
         let (mut app, _) = fixture();
         for c in [
             KeyCode::Char('C'),
+            KeyCode::Char('c'),
             KeyCode::Char('j'),
             KeyCode::Enter,
             KeyCode::Enter,
@@ -2076,6 +2217,7 @@ mod tests {
         }
         // flow is the fifth tile, after the four known topics.
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         for _ in 0..4 {
             key(&mut app, KeyCode::Char('j'));
         }
@@ -2153,6 +2295,7 @@ mod tests {
         };
         let (mut app, _) = fixture();
         key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Char('c'));
         for (w, h) in [(80, 40), (140, 45)] {
             std::fs::write(
                 format!("{dir}/control-overview-{w}.txt"),

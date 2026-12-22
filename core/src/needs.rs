@@ -2,7 +2,7 @@
 //! only (messages, profiles, checklist records), so both apps show the same
 //! rows and nothing is a local flag.
 //!
-//! Needs an answer: open asks, a contested channel whose lists run, and
+//! Needs an answer: open asks (an fyi one is listed but waits on nobody, `Reason::waits`), a contested channel whose lists run, and
 //! people's @mentions and DMs he hasn't answered. Bots' @mentions don't
 //! count, and the watcher's state is no row of its own: a channel waits on
 //! him through an ask (aei stall-judge, 2026-12-11). A message row clears
@@ -79,9 +79,36 @@ impl Row {
             Reason::Ask(l) => l.label().into(),
         }
     }
+
+    /// The #control note behind an ask row (its votes are the ask's
+    /// choices).
+    pub fn ask_id(&self) -> Option<&str> {
+        self.key.strip_prefix("ask:")
+    }
+
+    /// The newest `n` messages we hold of the row's thread (its root and
+    /// replies), oldest first: the queue's context lines. None for a row
+    /// with no thread (a contested list).
+    pub fn tail<'a>(&self, store: &'a Store, n: usize) -> Vec<&'a Message> {
+        let (Some(t), Some(ch)) = (&self.thread, store.channels.get(&self.channel)) else {
+            return vec![];
+        };
+        let mut ms: Vec<&Message> = std::iter::once(t)
+            .chain(ch.replies.get(t).into_iter().flatten())
+            .filter_map(|id| ch.messages.get(id))
+            .filter(|m| !m.deleted && !m.system)
+            .collect();
+        ms.split_off(ms.len().saturating_sub(n))
+    }
 }
 
 impl Reason {
+    /// It waits on him: every row but an fyi ask, a reminder that waits on
+    /// nobody (no 🚩, no push, not counted; aei ask-push skips it too).
+    pub fn waits(&self) -> bool {
+        !matches!(self, Reason::Ask(AskLevel::Fyi))
+    }
+
     /// An open ask's level; None for every other row.
     pub fn ask_level(&self) -> Option<AskLevel> {
         match self {
@@ -214,9 +241,9 @@ pub fn top_ask(rows: &[Row]) -> Option<AskLevel> {
 /// those can he close) and the ask manager has not hidden ([`Board::hidden`]),
 /// from its asker (the watcher raises the manager's asks for an agent): by level (hurting first), then newest first. Its
 /// channel is the ask's source channel and it opens the source thread
-/// ([`crate::control::Note::source_link`]); without a usable link, the
-/// source channel itself.
-fn ask_rows(control: &Board, op: &str) -> Vec<Row> {
+/// ([`crate::control::Note::source_link`]; a link with no thread means its
+/// message's own); without a usable link, the source channel itself.
+fn ask_rows(control: &Board, store: &Store, op: &str) -> Vec<Row> {
     let mut asks: Vec<(AskLevel, &crate::control::Note)> = control
         .card_requests()
         .into_iter()
@@ -233,9 +260,15 @@ fn ask_rows(control: &Board, op: &str) -> Vec<Row> {
                 Some(crate::links::Target::Message { id, thread, .. }) => (id, thread),
                 _ => (None, None),
             };
+            let channel = n.ask_channel().unwrap_or_default().to_string();
+            let thread = thread.or_else(|| {
+                let id = message.as_ref()?;
+                let held = store.channels.get(&channel)?.messages.get(id);
+                Some(held.and_then(|m| m.root.clone()).unwrap_or(id.clone()))
+            });
             Row {
                 reason: Reason::Ask(level),
-                channel: n.ask_channel().unwrap_or_default().to_string(),
+                channel,
                 who: n.asker.clone().unwrap_or_else(|| n.author.clone()),
                 text: one_line(what.unwrap_or_default()),
                 at: n.created_at,
@@ -333,7 +366,7 @@ pub fn rows(
         }
     }
     out.sort_by(|a, b| (a.at, &a.key).cmp(&(b.at, &b.key)));
-    let mut asks = ask_rows(control, op);
+    let mut asks = ask_rows(control, store, op);
     asks.append(&mut out);
     asks
 }
@@ -482,6 +515,63 @@ mod tests {
 
     fn keys(rows: &[Row]) -> Vec<String> {
         rows.iter().map(Row::label).collect()
+    }
+
+    #[test]
+    fn a_rows_tail_is_its_threads_newest_messages_oldest_first() {
+        use nostr::{EventBuilder, Keys, Kind, Tag};
+        let k = Keys::generate();
+        let mut store = Store::new("me".into());
+        let at = |n: u64, root: Option<&str>| {
+            let mut tags = vec![Tag::parse(["h", "c"]).unwrap()];
+            if let Some(r) = root {
+                tags.push(Tag::parse(["e", r, "", "root"]).unwrap());
+            }
+            EventBuilder::new(Kind::Custom(9), format!("m{n}\nmore"))
+                .tags(tags)
+                .custom_created_at(nostr::Timestamp::from(n))
+                .sign_with_keys(&k)
+                .unwrap()
+        };
+        let root = at(1, None);
+        let rid = root.id.to_hex();
+        store.apply(&root);
+        for n in 2..=5 {
+            store.apply(&at(n, Some(&rid)));
+        }
+        store.apply(&at(6, None));
+        let row = Row {
+            reason: Reason::Mention,
+            channel: "c".into(),
+            who: String::new(),
+            text: String::new(),
+            at: 1,
+            message: None,
+            thread: Some(rid),
+            key: String::new(),
+        };
+        let tail: Vec<String> = row
+            .tail(&store, 3)
+            .iter()
+            .map(|m| one_line(&m.content))
+            .collect();
+        assert_eq!(tail, ["m3", "m4", "m5"]);
+        assert!(
+            Row {
+                thread: None,
+                ..row.clone()
+            }
+            .tail(&store, 3)
+            .is_empty()
+        );
+        assert_eq!(
+            Row {
+                key: "ask:x".into(),
+                ..row
+            }
+            .ask_id(),
+            Some("x")
+        );
     }
 
     #[test]
@@ -1263,6 +1353,13 @@ mod tests {
             n.source_link(),
             Some(format!("buzz://message?channel={CH}&id=m1&thread=r1").as_str())
         );
+        // No thread in the link: the message's own, so ⏎ answers there.
+        let mut w = World::new();
+        let op = World::pk(&w.op);
+        w.store.channel_mut(CH);
+        let link = format!("buzz://message?channel={CH}&id=m1");
+        w.ask_raw(&bot, &op, &d(link), true, NOW - 600);
+        assert_eq!(w.rows()[0].thread.as_deref(), Some("m1"));
         for link in [format!("buzz://message?channel={DM}&id=m2"), "l".into()] {
             let mut w = World::new();
             let op = World::pk(&w.op);

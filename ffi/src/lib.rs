@@ -111,7 +111,8 @@ pub struct ChannelTab {
     /// `#name` for channels, `@name` for DMs.
     pub label: String,
     pub unread: u32,
-    /// Unread messages that mention us (every unread one, in a DM).
+    /// Unread messages from a person that mention us (in a DM, every one
+    /// from a person); a bot's @mention is plain unread (cd963ee5).
     pub mentions: u32,
     pub is_dm: bool,
     /// The section this tab came from; tabs reorder within their section.
@@ -1629,10 +1630,8 @@ impl Engine {
             flag_since: t.flag.map(|(_, at)| at),
             unread: ch.map_or(0, |c| c.unread.len() as u32),
             mentions: ch.map_or(0, |c| {
-                (if c.is_dm {
-                    c.unread.len()
-                } else {
-                    c.mentioned.len()
+                c.person_mentions(|pk| {
+                    needs::is_bot(&self.store, &self.agents, &self.checklists, pk)
                 }) as u32
             }),
             is_dm: ch.is_some_and(|c| c.is_dm),
@@ -2621,10 +2620,8 @@ impl Engine {
                 saved: &self.modes,
                 rows,
                 is_bot: &is_bot,
-                working: !self.agents.working(&self.store, channel, None).is_empty(),
                 // The phone sends no typing pulses.
                 typed: 0,
-                now: now(),
             },
             channel,
         )
@@ -3619,6 +3616,101 @@ mod tests {
             .unwrap();
         c.engine.lock().unwrap().fold(&reply, true);
         assert!(c.needs_you().is_empty());
+    }
+
+    /// cd963ee5: the ask manager's conversation ask (source "conversation",
+    /// one 👍 choice) is an ordinary ask to the phone: a Needs row with its
+    /// level, the strip's request, and 🚩 on its channel's tab. A bot's
+    /// @mention there is no @N.
+    #[test]
+    fn a_conversation_ask_is_a_row_a_request_and_a_flag() {
+        use nostr::{EventBuilder, Kind, Timestamp};
+        let ch = "2130646b-d6c8-4ec3-93e3-36f77bee1a37";
+        let mut e = engine();
+        let (op, bot) = (Keys::generate(), Keys::generate());
+        let (opk, bpk) = (op.public_key().to_hex(), bot.public_key().to_hex());
+        let me = e.store.me.clone();
+        e.checklists.trust.owner = opk.clone();
+        e.store.channel_mut(ch).name = "beacon".into();
+        e.store.profiles.entry(bpk.clone()).or_default().is_agent = true;
+        e.tabs = vec![ch.into()];
+        let link = format!("buzz://message?channel={ch}&id=m2&thread=r1");
+        let d = serde_json::json!({"level": "waiting", "what": "taskbot asks which name to ship",
+            "do": format!("Answer taskbot in #beacon: {link}"), "cost": "#beacon waits on you",
+            "channel": ch, "link": link});
+        let content = format!(
+            "**ask** for 2026-12-21.\n\n{}\n{d:#}\n```",
+            ctl::DETAILS_FENCE
+        );
+        let tags: Vec<Tag> = [
+            vec!["h", ctl::DEFAULT_CHANNEL],
+            vec![ctl::TAG_TOPIC, "ask"],
+            vec![ctl::TAG_SCHEMA, "ask/1"],
+            vec![ctl::TAG_DAY, "2026-12-21"],
+            vec![ctl::TAG_SOURCE, "conversation"],
+            vec![ctl::TAG_ACTION, "ok", "👍"],
+            vec![ctl::TAG_APPROVER, &opk],
+            vec![ctl::TAG_ASK_ASKER, &bpk],
+            vec![ctl::TAG_STATUS, "open"],
+        ]
+        .into_iter()
+        .map(|t| Tag::parse(t).unwrap())
+        .collect();
+        let ask = EventBuilder::new(Kind::Custom(9), content)
+            .tags(tags)
+            .custom_created_at(Timestamp::from(now() - 60))
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        // As the watcher's: its asker tag is believed on its notes only.
+        let watcher =
+            nostr::PublicKey::from_hex(buzz_vim_core::checklist::DEFAULT_WATCHER).unwrap();
+        let ask = Event::new(
+            ask.id,
+            watcher,
+            ask.created_at,
+            ask.kind,
+            ask.tags,
+            ask.content,
+            ask.sig,
+        );
+        e.control.apply(&ask);
+        let ping = EventBuilder::new(Kind::Custom(9), "@you which name?")
+            .tags([
+                Tag::parse(["h", ch]).unwrap(),
+                Tag::parse(["p", &me]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::from(now() - 30))
+            .sign_with_keys(&bot)
+            .unwrap();
+        e.fold(&ping, true);
+        let c = Client {
+            engine: Arc::new(Mutex::new(e)),
+            stop: Arc::new(tokio::sync::Notify::new()),
+        };
+        let rows = c.needs_you();
+        assert_eq!(rows.len(), 1, "the ask alone: a bot's mention is no row");
+        let r = &rows[0];
+        assert_eq!(
+            (r.channel_label.as_str(), r.who_name.as_str()),
+            (
+                "#beacon",
+                c.engine.lock().unwrap().store.name_of(&bpk).as_str()
+            )
+        );
+        assert_eq!(r.text, "taskbot asks which name to ship");
+        assert_eq!(r.level.as_deref(), Some("waiting"));
+        assert_eq!(r.link, link);
+        assert_eq!(c.ask_level().as_deref(), Some("waiting"));
+        let o = c.control_overview();
+        assert!(
+            o.requests
+                .iter()
+                .any(|q| q.id == ask.id.to_hex() && q.source == "conversation")
+        );
+        let tabs = c.tabs();
+        assert_eq!(tabs[0].flag.as_deref(), Some("🚩"));
+        assert!(c.engine.lock().unwrap().store.channels[ch].mentioned.len() == 1);
+        assert_eq!(tabs[0].mentions, 0, "a bot's @mention is no @N");
     }
 
     /// Q from the phone: the same core message as the terminal's, the

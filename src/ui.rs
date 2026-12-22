@@ -304,12 +304,17 @@ fn draw_vote(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(a) = app.control_vote.and_then(|i| n.actions.get(i)) else {
         return;
     };
+    // An ask says what it asks: a new one may have slid in under the cursor.
+    let what = n.details.as_ref().ok().and_then(|d| d["what"].as_str());
     let lines = vec![
         Line::styled(
             format!("Vote {} {} on this request?", a.name, a.emoji),
             theme::bright(),
         ),
-        Line::raw(""),
+        Line::styled(
+            clip(&crate::needs::one_line(what.unwrap_or_default()), 58),
+            theme::text(),
+        ),
         Line::styled(
             format!(
                 "{} › {} {}",
@@ -446,13 +451,10 @@ fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
             let running = state.mode == crate::chanmode::ChanMode::Running;
             let ch = ch.filter(|_| !running);
             let unread = ch.map_or(0, |c| c.unread.len());
-            // In a DM every message is to you.
             let mentions = ch.map_or(0, |c| {
-                if c.is_dm {
-                    c.unread.len()
-                } else {
-                    c.mentioned.len()
-                }
+                c.person_mentions(|pk| {
+                    crate::needs::is_bot(&app.store, &app.agents, &app.checklists, pk)
+                })
             });
             // Two fixed cells after the name, unread dot then spinner, so
             // tabs never change width as these come and go; a mention
@@ -1653,7 +1655,7 @@ fn draw_status(f: &mut Frame, app: &mut App, row: Rect, channel: &str, hint: boo
     if sum.is_empty() {
         let mut spans = vec![Span::raw(" ")];
         flag(&mut spans);
-        if hint {
+        if hint && flags > 0 {
             spans.push(Span::styled("  need you · ! next", theme::faint()));
         }
         f.render_widget(Paragraph::new(Line::from(spans)), row);
@@ -4225,7 +4227,8 @@ mod tests {
         post(
             &bot,
             "⚠ agent process crashed (exit 137); respawned",
-            now - 1200,
+            // Today's, also in the first 20 minutes after midnight.
+            (now - 1200).max(crate::checklist::local_midnight(now)),
         );
         post(
             &bot,

@@ -130,7 +130,7 @@ const SCREENS: Section = (
         ("a", "agents", Both),
         ("c", "checklist", Both),
         ("w", "routing", Help),
-        ("C", "control", Help),
+        ("C", "waiting on you (c: cockpit)", Help),
         ("B", "set Claude subscription", Help),
         ("q Q ^q", "ask #quick", Help),
     ],
@@ -149,8 +149,9 @@ const ROUTING: Section = (
 const CONTROL: Section = (
     "control (C)",
     &[
-        ("⏎ l", "open request / topic / day", Help),
-        ("1-9", "vote on a request", Help),
+        ("⏎ l", "open row / request / topic", Help),
+        ("1-9", "react to an ask / vote", Help),
+        ("c", "queue / cockpit", Help),
         ("o", "a note's images", Help),
         ("r", "reload #control", Help),
     ],
