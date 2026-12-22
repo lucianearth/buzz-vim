@@ -4227,7 +4227,8 @@ mod tests {
         post(
             &bot,
             "⚠ agent process crashed (exit 137); respawned",
-            now - 1200,
+            // Today's, also in the first 20 minutes after midnight.
+            (now - 1200).max(crate::checklist::local_midnight(now)),
         );
         post(
             &bot,
