@@ -808,9 +808,9 @@ const VOTE_HOLD: Duration = Duration::from_secs(1);
 /// and the next one's buttons slide under the thumb.
 #[derive(Default)]
 pub(crate) struct VoteHold {
-    /// What places the strip's buttons, as last drawn: the error above it,
-    /// each row's id and vote counts.
-    drawn: (Option<String>, Vec<(String, Vec<u32>)>),
+    /// What places the strip's buttons, as last drawn: the loading and error
+    /// lines above it, each row's id and vote counts.
+    drawn: (bool, Option<String>, Vec<(String, Vec<u32>)>),
     until: Option<Instant>,
 }
 
@@ -828,7 +828,7 @@ impl Engine {
         );
         let votes = |r: &ControlRequest| r.actions.iter().map(|a| a.votes).collect();
         let rows = o.requests.iter().map(|r| (r.id.clone(), votes(r)));
-        let drawn = (o.error.clone(), rows.collect());
+        let drawn = (o.loaded, o.error.clone(), rows.collect());
         if drawn != self.vote_hold.drawn {
             self.vote_hold = VoteHold {
                 drawn,
@@ -1709,20 +1709,18 @@ mod tests {
         // An ask that arrives moves the rows too.
         let t = t + ms(5000);
         e.control_screen(t);
-        e.on_control_live(&ask(&me, NOW + 4));
+        let last = ask(&me, NOW + 4);
+        e.on_control_live(&last);
         e.control_screen(t + ms(2000));
         held(e.vote(&id(0), 0, t + ms(2300)));
-        // So does an error drawn above them, and a vote the relay refused.
+        // So does an error drawn above them, or the loading line going.
         e.control.error = Some("no".into());
         e.control_screen(t + ms(4000));
         held(e.vote(&id(0), 0, t + ms(4999)));
         assert!(e.vote(&id(0), 0, t + ms(5000)).is_ok());
-        e.control_screen(t + ms(5010));
-        let v = buzz_sdk::build_reaction(asks[0].id, "👎").unwrap();
-        let v = e.relay.sign(v).unwrap();
-        e.on_voted(&v, "no".into(), Err(anyhow::anyhow!("relay rejected")));
+        e.control.loaded = true;
         e.control_screen(t + ms(7000));
-        held(e.vote(&id(0), 0, t + ms(7999)));
+        held(e.vote(&last.id.to_hex(), 0, t + ms(7999)));
     }
 
     #[test]
