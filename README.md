@@ -126,7 +126,7 @@ the new thread in #quick, where the answer comes.
 The control chip, last in the tab row after routing, is the terminal's cockpit (`C` then `c`) in the same
 ops-cockpit style, from the same core: every open request on top in an amber card (hurting asks first, then
 newest first, fyi asks last; the terminal shows the first 3), each headed by its topic (an ask by its channel's
-name) with what it asks, how to answer (a tap opens the message the ask came from, in the channel or its thread; any other request's note) and a button per declared action (outlined, filled once you have voted it; a tap reacts with that action's emoji, which is the vote; a dim button says why you can't vote it),
+name) with what it asks, how to answer (a tap opens the message the ask came from, in the channel or its thread; any other request's note) and a button per declared action (outlined, filled once you have voted it; a tap reacts with that action's emoji, which is the vote; a dim button says why you can't vote it; for a second after a vote, or after the rows changed, a tap votes nothing, so a double tap can't answer the next ask),
 a tile per topic (status color and glyph, the worst note's line, a 14-day sparkline of the topic's key
 metric), the newest hooks note's gauges (value, baseline, delta in its tone, 14 days) and its seats. A tile
 opens the topic's days, a day its note (the hooks note has its status by day, gauges, trend charts and
@@ -136,7 +136,8 @@ shortened; tap "shortened · show all" for the whole text in a sheet. Pull down 
 After the app dies while open (a crash, a hang, a jetsam kill), the next launch skips restoring
 the last tab and open threads. That launch, and one after a core panic or a MetricKit report, posts a crash
 report (a summary plus its JSON) to #buzz-vim-ios-crash before the sync starts. iOS ending it in the background, also when only a push had woken
-it there, is no death; one at launch, before it is active, is left to MetricKit. The report names no
+it there, is no death. One at launch, before it is active, is left to MetricKit, and the next launch restores the
+same tab and threads. The report names no
 channel or person: the breadcrumbs log a tab as its kind and the start of its id, and quoted text in a
 panic is replaced by its length. Only a logged-in member of that channel gets one through; for anyone
 else the relay refuses it, quietly, once a session. Until the relay accepts it, the report waits in

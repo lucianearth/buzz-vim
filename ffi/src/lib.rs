@@ -613,6 +613,7 @@ struct Engine {
     /// opened (then a reconnect reloads it).
     control: Board,
     control_open: bool,
+    vote_hold: control::VoteHold,
 }
 
 fn now() -> u64 {
@@ -732,6 +733,7 @@ impl Client {
             checklist_for: None,
             control: Board::new(ctl::DEFAULT_CHANNEL),
             control_open: false,
+            vote_hold: Default::default(),
         };
         let engine = Arc::new(Mutex::new(engine));
         {
@@ -3378,6 +3380,7 @@ mod tests {
             checklist_for: None,
             control: Board::new(ctl::DEFAULT_CHANNEL),
             control_open: false,
+            vote_hold: Default::default(),
         }
     }
 

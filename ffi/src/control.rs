@@ -5,6 +5,8 @@
 //! Flat records with their labels already written, like the rest of the
 //! door: Swift draws, the core decides.
 
+use std::time::{Duration, Instant};
+
 use buzz_vim_core::control::{self, Board, Gauge, Health, Note, Tone, Unit};
 use nostr::{Event, EventId};
 use serde_json::Value;
@@ -799,7 +801,39 @@ pub(crate) fn note(
     }
 }
 
+/// No vote for this long after a vote or a change in the strip's rows.
+const VOTE_HOLD: Duration = Duration::from_secs(1);
+
+/// Keeps a tap off the wrong request: a vote closes an ask, so its row goes
+/// and the next one's buttons slide under the thumb.
+#[derive(Default)]
+pub(crate) struct VoteHold {
+    /// The strip's rows as last drawn.
+    rows: Vec<String>,
+    until: Option<Instant>,
+}
+
 impl Engine {
+    /// The first screen, as the phone draws it at `at`: when its rows
+    /// changed, votes wait ([`VoteHold`]).
+    fn control_screen(&mut self, at: Instant) -> ControlOverview {
+        let o = overview(
+            &self.control,
+            &self.me(),
+            &|p| self.store.name_of(p),
+            &|c| self.store.label(c),
+            &today(),
+            now(),
+        );
+        if !o.requests.iter().map(|r| &r.id).eq(&self.vote_hold.rows) {
+            self.vote_hold = VoteHold {
+                rows: o.requests.iter().map(|r| r.id.clone()).collect(),
+                until: Some(at + VOTE_HOLD),
+            };
+        }
+        o
+    }
+
     /// The control channel's history and its live tail.
     pub(crate) fn load_control(&mut self) {
         self.control_open = true;
@@ -867,7 +901,7 @@ impl Engine {
         self.want_profiles([ev.pubkey.to_hex()]);
     }
 
-    pub(crate) fn vote(&mut self, note: &str, action: u32) -> Result<(), BuzzError> {
+    pub(crate) fn vote(&mut self, note: &str, action: u32, at: Instant) -> Result<(), BuzzError> {
         let me = self.me();
         let n = self
             .control
@@ -877,6 +911,11 @@ impl Engine {
         self.control
             .can_vote(n, i, &me)
             .map_err(BuzzError::Failed)?;
+        if self.vote_hold.until.is_some_and(|t| at < t) {
+            return Err(BuzzError::Failed(
+                "tap ignored: the list just changed".into(),
+            ));
+        }
         let a = n.actions[i].clone();
         let id = EventId::from_hex(note).map_err(|e| BuzzError::Failed(e.to_string()))?;
         let ev = buzz_sdk::build_reaction(id, &a.emoji)
@@ -885,6 +924,7 @@ impl Engine {
         // Counted at once, so a second tap is refused (one vote per
         // request) and the buttons dim; taken back if the relay refuses.
         self.control.apply(&ev);
+        self.vote_hold.until = Some(at + VOTE_HOLD);
         let r = self.relay.clone();
         let label = a.name;
         self.spawn(async move {
@@ -921,16 +961,7 @@ impl Client {
     }
 
     pub fn control_overview(&self) -> ControlOverview {
-        let e = self.engine.lock().unwrap();
-        let me = e.me();
-        overview(
-            &e.control,
-            &me,
-            &|p| e.store.name_of(p),
-            &|c| e.store.label(c),
-            &today(),
-            now(),
-        )
+        self.engine.lock().unwrap().control_screen(Instant::now())
     }
 
     /// A topic's notes, newest day first, then by source.
@@ -960,10 +991,14 @@ impl Client {
     }
 
     /// Vote for a request's action: its declared emoji as a reaction. Errs
-    /// at once when you can't (closed, not an approver, voted already);
+    /// at once when you can't (closed, not an approver, voted already, or
+    /// within a second of a vote or a change in the strip's rows);
     /// how the send went comes as a notice.
     pub fn control_vote(&self, note: String, action: u32) -> Result<(), BuzzError> {
-        self.engine.lock().unwrap().vote(&note, action)
+        self.engine
+            .lock()
+            .unwrap()
+            .vote(&note, action, Instant::now())
     }
 }
 
@@ -1531,14 +1566,14 @@ mod tests {
         assert_eq!(e.control.open_requests().len(), 2);
 
         let id = mine.id.to_hex();
-        assert!(e.vote(&id, 0).is_ok());
+        assert!(e.vote(&id, 0, Instant::now()).is_ok());
         assert!(
-            matches!(e.vote(&id, 3), Err(BuzzError::Failed(m)) if m == "this request has 1 actions")
+            matches!(e.vote(&id, 3, Instant::now()), Err(BuzzError::Failed(m)) if m == "this request has 1 actions")
         );
-        assert!(matches!(e.vote(&theirs.id.to_hex(), 0),
+        assert!(matches!(e.vote(&theirs.id.to_hex(), 0, Instant::now()),
             Err(BuzzError::Failed(m)) if m == "only the note's approvers can vote on it"));
         assert!(
-            matches!(e.vote(&"cd".repeat(32), 0), Err(BuzzError::Failed(m)) if m == "that note isn't loaded")
+            matches!(e.vote(&"cd".repeat(32), 0, Instant::now()), Err(BuzzError::Failed(m)) if m == "that note isn't loaded")
         );
 
         // The relay took it: the vote counts and a second one is refused.
@@ -1550,7 +1585,7 @@ mod tests {
         let o = overview(&e.control, &me, &name, &chan, TODAY, NOW);
         let r = o.requests.iter().find(|r| r.id == id).unwrap();
         assert_eq!((r.actions[0].votes, r.actions[0].mine), (1, true));
-        assert!(e.vote(&id, 0).is_err());
+        assert!(e.vote(&id, 0, Instant::now()).is_err());
         assert_eq!(e.notices.last().map(String::as_str), Some("voted stage 🚀"));
         // A refused one says so and counts nothing.
         e.on_voted(
@@ -1586,14 +1621,14 @@ mod tests {
         );
         e.on_control_live(&req);
         let id = req.id.to_hex();
-        assert!(e.vote(&id, 0).is_ok());
+        assert!(e.vote(&id, 0, Instant::now()).is_ok());
         // Before the relay answers: a double tap, or the decline beside it,
         // is refused, and both buttons say so.
         assert!(
-            matches!(e.vote(&id, 0), Err(BuzzError::Failed(m)) if m == "you already voted approve")
+            matches!(e.vote(&id, 0, Instant::now()), Err(BuzzError::Failed(m)) if m == "you already voted approve")
         );
         assert!(
-            matches!(e.vote(&id, 1), Err(BuzzError::Failed(m)) if m == "you already voted approve")
+            matches!(e.vote(&id, 1, Instant::now()), Err(BuzzError::Failed(m)) if m == "you already voted approve")
         );
         let o = overview(&e.control, &me, &name, &chan, TODAY, NOW);
         let r = o.requests.iter().find(|r| r.id == id).unwrap();
@@ -1613,6 +1648,61 @@ mod tests {
         let r = o.requests.iter().find(|r| r.id == id).unwrap();
         assert_eq!(r.actions[0].votes, 0);
         assert!(r.actions.iter().all(|a| a.blocked.is_none()));
+    }
+
+    /// A vote closes an ask and the next one's buttons slide under the
+    /// thumb: for a second no request takes a vote, nor after the rows
+    /// changed on their own.
+    #[test]
+    fn a_double_tap_cannot_answer_the_next_ask() {
+        let mut e = crate::tests::engine();
+        let me = e.me();
+        let bot = Keys::generate();
+        let src = "2130646b-d6c8-4ec3-93e3-36f77bee1a37";
+        let ask = |approver: &str, at: u64| {
+            let d = json!({"level": "waiting", "what": "w", "do": "d", "cost": "c",
+                "channel": src, "link": "l"});
+            let tags = [
+                vec![TAG_ACTION, "no", "👎"],
+                vec![TAG_APPROVER, approver],
+                vec![TAG_STATUS, "open"],
+            ];
+            note_ev(&bot, "ask", "ask/1", TODAY, "taskbot", at, &d, &tags)
+        };
+        let theirs = ask(&"ab".repeat(32), NOW);
+        let asks = [ask(&me, NOW + 1), ask(&me, NOW + 2), ask(&me, NOW + 3)];
+        for a in asks.iter().chain([&theirs]) {
+            e.on_control_live(a);
+        }
+        let id = |i: usize| asks[i].id.to_hex();
+        let held = |r: Result<(), BuzzError>| {
+            assert!(
+                matches!(r, Err(BuzzError::Failed(m)) if m == "tap ignored: the list just changed")
+            )
+        };
+        let ms = Duration::from_millis;
+        let t = Instant::now();
+        assert_eq!(e.control_screen(t).requests.len(), 4);
+        // The rows have only just appeared.
+        held(e.vote(&id(2), 0, t + ms(999)));
+        // Refused for its own reason: that starts no wait.
+        let t = t + ms(1000);
+        assert!(e.vote(&theirs.id.to_hex(), 0, t).is_err());
+        assert!(e.vote(&id(2), 0, t).is_ok());
+        // The second tap, before and after the redraw that moves the rows.
+        held(e.vote(&id(1), 0, t + ms(20)));
+        assert_eq!(e.control_screen(t + ms(50)).requests.len(), 3);
+        held(e.vote(&id(1), 0, t + ms(1049)));
+        // A redraw of the same rows doesn't make the wait longer.
+        e.control_screen(t + ms(1000));
+        assert!(e.vote(&id(1), 0, t + ms(1050)).is_ok());
+        // An ask that arrives moves the rows too.
+        let t = t + ms(5000);
+        e.control_screen(t);
+        e.on_control_live(&ask(&me, NOW + 4));
+        e.control_screen(t + ms(2000));
+        held(e.vote(&id(0), 0, t + ms(2300)));
+        assert!(e.vote(&id(0), 0, t + ms(3000)).is_ok());
     }
 
     #[test]
