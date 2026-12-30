@@ -809,8 +809,9 @@ const VOTE_HOLD: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub(crate) struct VoteHold {
     /// What places the strip's buttons, as last drawn: the loading and error
-    /// lines above it, each row's id and vote counts.
-    drawn: (bool, Option<String>, Vec<(String, Vec<u32>)>),
+    /// lines above it, and each row's id and vote counts.
+    above: (bool, Option<String>),
+    rows: Vec<(String, Vec<u32>)>,
     until: Option<Instant>,
 }
 
@@ -827,11 +828,16 @@ impl Engine {
             now(),
         );
         let votes = |r: &ControlRequest| r.actions.iter().map(|a| a.votes).collect();
-        let rows = o.requests.iter().map(|r| (r.id.clone(), votes(r)));
-        let drawn = (o.loaded, o.error.clone(), rows.collect());
-        if drawn != self.vote_hold.drawn {
+        let rows: Vec<_> = o
+            .requests
+            .iter()
+            .map(|r| (r.id.clone(), votes(r)))
+            .collect();
+        let above = (o.loaded, o.error.clone());
+        if (&above, &rows) != (&self.vote_hold.above, &self.vote_hold.rows) {
             self.vote_hold = VoteHold {
-                drawn,
+                above,
+                rows,
                 until: Some(at + VOTE_HOLD),
             };
         }
@@ -1718,6 +1724,7 @@ mod tests {
         e.control_screen(t + ms(4000));
         held(e.vote(&id(0), 0, t + ms(4999)));
         assert!(e.vote(&id(0), 0, t + ms(5000)).is_ok());
+        e.control_screen(t + ms(5010));
         e.control.loaded = true;
         e.control_screen(t + ms(7000));
         held(e.vote(&last.id.to_hex(), 0, t + ms(7999)));
