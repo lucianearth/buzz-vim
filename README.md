@@ -124,8 +124,9 @@ name, id, link, open thread and latest 30 messages' ids); tap it again to take t
 the new thread in #quick, where the answer comes.
 
 The control chip, last in the tab row after routing, is the terminal's cockpit (`C` then `c`) in the same
-ops-cockpit style, from the same core: the open requests on top in an amber card, each headed by its topic
-(an ask by its channel's name) with a button per declared action (outlined, filled once you have voted it; a tap reacts with that action's emoji, which is the vote; a dim button says why you can't vote it),
+ops-cockpit style, from the same core: every open request on top in an amber card (hurting asks first, then
+newest first, fyi asks last; the terminal shows the first 3), each headed by its topic (an ask by its channel's
+name) with what it asks, how to answer (a tap opens the ask's thread, any other request's note) and a button per declared action (outlined, filled once you have voted it; a tap reacts with that action's emoji, which is the vote; a dim button says why you can't vote it),
 a tile per topic (status color and glyph, the worst note's line, a 14-day sparkline of the topic's key
 metric), the newest hooks note's gauges (value, baseline, delta in its tone, 14 days) and its seats. A tile
 opens the topic's days, a day its note (the hooks note has its status by day, gauges, trend charts and
@@ -133,7 +134,7 @@ tables; any other schema shows its details as JSON). Long details, like long mes
 shortened; tap "shortened · show all" for the whole text in a sheet. Pull down to read #control again.
 
 After the app dies in the foreground (a crash, a hang, a jetsam kill), the next launch skips restoring
-the last tab and open threads. That launch, and one after a core panic or a MetricKit report, posts a crash
+the last tab and open threads. iOS ending it in the background, or after a push woke it there, is no crash. That launch, and one after a core panic or a MetricKit report, posts a crash
 report (a summary plus its JSON) to #buzz-vim-ios-crash before the sync starts. The report names no
 channel or person: the breadcrumbs log a tab as its kind and the start of its id, and quoted text in a
 panic is replaced by its length. Only a logged-in member of that channel gets one through; for anyone

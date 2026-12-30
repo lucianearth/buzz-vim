@@ -244,15 +244,11 @@ pub fn top_ask(rows: &[Row]) -> Option<AskLevel> {
 /// ([`crate::control::Note::source_link`]; a link with no thread means its
 /// message's own); without a usable link, the source channel itself.
 fn ask_rows(control: &Board, store: &Store, op: &str) -> Vec<Row> {
-    let mut asks: Vec<(AskLevel, &crate::control::Note)> = control
+    control
         .card_requests()
         .into_iter()
         .filter(|n| n.approvers.iter().any(|a| a == op))
         .filter_map(|n| Some((n.ask_level()?, n)))
-        .collect();
-    // Newest first already; the sort is stable.
-    asks.sort_by_key(|(l, _)| std::cmp::Reverse(*l));
-    asks.into_iter()
         .map(|(level, n)| {
             // A well-formed ask has a string `what` and `channel`.
             let what = n.details.as_ref().ok().and_then(|d| d["what"].as_str());

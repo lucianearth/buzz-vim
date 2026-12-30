@@ -117,8 +117,14 @@ pub struct ControlRequest {
     pub channel: Option<String>,
     pub day: String,
     pub source: String,
-    /// The summary's first line.
+    /// What it asks: an ask's `what`, else the summary's first line.
     pub line: String,
+    /// An ask's `do`, how to answer it, without `link` (a tap opens that);
+    /// None for any other request.
+    pub how: Option<String>,
+    /// An ask's source thread ([`Note::source_link`]), where an answer in
+    /// words goes; None when there is none to open.
+    pub link: Option<String>,
     /// "open", "closed", "superseded" (a newer note for its day and source
     /// replaced it; not votable), or "?" when it has none.
     pub status: String,
@@ -189,10 +195,8 @@ pub struct ControlOverview {
     /// False until the first load answers.
     pub loaded: bool,
     pub error: Option<String>,
-    /// Open requests, newest first, at most `STRIP_MAX`.
+    /// Every open request, in [`Board::card_requests`]' order.
     pub requests: Vec<ControlRequest>,
-    /// Open requests past those (they are on their topic tiles).
-    pub more_requests: u32,
     pub tiles: Vec<ControlTile>,
     /// The newest hooks note's id, its gauges, seats and "hooks 10-21 taskbot".
     pub hooks: Option<String>,
@@ -366,13 +370,26 @@ pub(crate) fn request(
     now: u64,
 ) -> ControlRequest {
     let st = board.status(n);
+    let link = n.source_link();
+    // An ask's own words; None for any other request.
+    let ask = |k: &str| n.ask_level().and(n.details.as_ref().ok()?[k].as_str());
     ControlRequest {
         id: n.id.clone(),
         topic: n.topic.clone(),
         channel: n.ask_channel().map(label),
         day: n.day.clone().unwrap_or_else(|| "?".into()),
         source: n.source.clone().unwrap_or_else(|| "?".into()),
-        line: control::one_liner(&n.summary),
+        line: ask("what").map_or_else(|| control::one_liner(&n.summary), |w| w.trim().into()),
+        // "Answer taskbot in #fixes: <link>" loses the link and its colon.
+        how: ask("do")
+            .map(|d| {
+                let d = d.trim();
+                link.and_then(|l| d.strip_suffix(l))
+                    .map_or(d, |d| d.trim_end().trim_end_matches(':'))
+            })
+            .filter(|d| !d.is_empty())
+            .map(str::to_string),
+        link: link.map(str::to_string),
         status: st.status.unwrap_or_else(|| "?".into()),
         outcome: st.outcome,
         actions: board
@@ -431,7 +448,6 @@ pub(crate) fn overview(
     today: &str,
     now: u64,
 ) -> ControlOverview {
-    let open = board.card_requests();
     let days = control::days_ending(today, control::SPARK_DAYS);
     let hooks = board.newest_hooks();
     let seats = hooks
@@ -447,12 +463,11 @@ pub(crate) fn overview(
     ControlOverview {
         loaded: board.loaded,
         error: board.error.clone(),
-        requests: open
-            .iter()
-            .take(control::STRIP_MAX)
+        requests: board
+            .card_requests()
+            .into_iter()
             .map(|n| request(board, n, me, name, label, now))
             .collect(),
-        more_requests: open.len().saturating_sub(control::STRIP_MAX) as u32,
         tiles: board
             .tiles(today)
             .into_iter()
@@ -1191,7 +1206,6 @@ mod tests {
             r.actions[1].blocked.as_deref(),
             Some("you already voted approve")
         );
-        assert_eq!(o.more_requests, 0);
 
         // Someone who isn't an approver sees why the buttons won't vote.
         let theirs = overview(&b, &other.public_key().to_hex(), &name, &chan, TODAY, NOW);
@@ -1647,6 +1661,87 @@ mod tests {
             .collect();
         let named = format!("#{src}");
         assert_eq!(heads, vec![("deploy", None), ("ask", Some(named.as_str()))]);
+    }
+
+    /// Every open request is on the strip, in the queue's order: hurting
+    /// asks, then the rest newest first, fyi asks last.
+    #[test]
+    fn the_strip_lists_every_open_request_hurting_first() {
+        let k = Keys::generate();
+        let src = "2130646b-d6c8-4ec3-93e3-36f77bee1a37";
+        let mut b = Board::new(CH);
+        let open = [vec![TAG_ACTION, "go", "👍"], vec![TAG_STATUS, "open"]];
+        // The oldest is hurting, the newest an fyi.
+        for i in 0..12u64 {
+            let level = ["hurting", "waiting", "fyi"][usize::from(i > 0) + usize::from(i == 11)];
+            let d = json!({"level": level, "what": format!("ask {i}"), "do": "d", "cost": "c",
+                "channel": src, "link": format!("buzz://message?channel={src}&id=m1")});
+            b.apply(&note_ev(
+                &k,
+                "ask",
+                "ask/1",
+                TODAY,
+                "taskbot",
+                NOW - 100 + i,
+                &d,
+                &open,
+            ));
+        }
+        // No ask, so no level: by its age among the waiting ones.
+        b.apply(&note_ev(
+            &k,
+            "deploy",
+            "deploy/1",
+            TODAY,
+            "opsbot",
+            NOW - 50,
+            &json!({}),
+            &open,
+        ));
+        let o = overview(&b, "", &|s| s.into(), &chan, TODAY, NOW);
+        let lines: Vec<&str> = o.requests.iter().map(|r| r.line.as_str()).collect();
+        let mut want = vec!["ask 0".to_string(), "deploy for 2026-10-21.".into()];
+        want.extend((1..11).rev().map(|i| format!("ask {i}")));
+        want.push("ask 11".into());
+        assert_eq!(lines, want);
+        assert!(o.requests.iter().all(|r| r.actions.len() == 1));
+    }
+
+    /// A strip row says what an ask asks and how to answer it, without the
+    /// raw link its tap opens.
+    #[test]
+    fn a_strip_row_says_what_and_how_and_links_the_thread() {
+        let k = Keys::generate();
+        let src = "2130646b-d6c8-4ec3-93e3-36f77bee1a37";
+        let thread = format!("buzz://message?channel={src}&id=m1&thread=r1");
+        let mut b = Board::new(CH);
+        let open = [vec![TAG_ACTION, "ok", "👍"], vec![TAG_STATUS, "open"]];
+        let row = |b: &mut Board, how: &str, link: &str, at: u64| {
+            let d = json!({"level": "waiting", "what": "OK to move it?", "do": how, "cost": "c",
+                "channel": src, "link": link});
+            b.apply(&note_ev(
+                &k, "ask", "ask/1", TODAY, "taskbot", at, &d, &open,
+            ));
+            let o = overview(b, "", &|s| s.into(), &chan, TODAY, NOW);
+            let r = &o.requests[0];
+            (r.line.clone(), r.how.clone(), r.link.clone())
+        };
+        let how = format!("Answer taskbot in #fixes: {thread}");
+        assert_eq!(
+            row(&mut b, &how, &thread, NOW - 20),
+            (
+                "OK to move it?".into(),
+                Some("Answer taskbot in #fixes".into()),
+                Some(thread.clone())
+            )
+        );
+        // Nothing but the link: no line, the tap is the way.
+        assert_eq!(row(&mut b, &thread, &thread, NOW - 15).1, None);
+        // A link that opens nothing: the text as it is, the tap opens the note.
+        assert_eq!(
+            row(&mut b, "see l", "l", NOW - 10),
+            ("OK to move it?".into(), Some("see l".into()), None)
+        );
     }
 
     /// An ask's page opens its source thread (`details.link`), not
