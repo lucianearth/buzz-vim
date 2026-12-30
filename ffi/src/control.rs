@@ -122,8 +122,8 @@ pub struct ControlRequest {
     /// An ask's `do`, how to answer it, without `link` (a tap opens that);
     /// None for any other request.
     pub how: Option<String>,
-    /// An ask's source thread ([`Note::source_link`]), where an answer in
-    /// words goes; None when there is none to open.
+    /// Where an ask came from ([`Note::source_link`]), so where an answer in
+    /// words goes; None when there is nothing to open.
     pub link: Option<String>,
     /// "open", "closed", "superseded" (a newer note for its day and source
     /// replaced it; not votable), or "?" when it has none.

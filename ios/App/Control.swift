@@ -175,8 +175,8 @@ private struct Card: ViewModifier {
 
 /// The amber strip on top: every open request, what it asks and how to
 /// answer, a button per declared action (its emoji is the vote), the
-/// approvers and its age. A tap on the words opens the thread an ask came
-/// from, any other request's note.
+/// approvers and its age. A tap on the words opens the message an ask
+/// came from (its thread, when the link names one), any other request's note.
 private struct RequestStrip: View {
     let client: Client
     let requests: [ControlRequest]
@@ -222,7 +222,7 @@ private struct RequestBlock: View {
                         .foregroundStyle(theme.muted)
                     if open != nil {
                         Spacer()
-                        Text(r.link == nil ? "note ›" : "thread ›")
+                        Text("open ›")
                             .foregroundStyle(theme.faint)
                             .layoutPriority(1)
                     }
