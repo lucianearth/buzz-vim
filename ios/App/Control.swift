@@ -50,7 +50,10 @@ struct ControlView: View {
         .clipped()
         // A tap on an ask's alert or the asks' card lands on the overview's open asks.
         .onChange(of: model.controlTaps) { _, _ in path = [] }
+        // Buttons may come up under a second tap (a double tap on back).
+        .onChange(of: path) { _, _ in client.holdVotes() }
         .onAppear {
+            client.holdVotes()
             // Once per page; pull down to read it again.
             if !asked {
                 asked = true

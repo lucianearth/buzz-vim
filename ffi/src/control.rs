@@ -801,21 +801,22 @@ pub(crate) fn note(
     }
 }
 
-/// No vote for this long after a vote or a change in the strip's rows.
+/// No vote for this long after a vote or a move of the vote buttons.
 const VOTE_HOLD: Duration = Duration::from_secs(1);
 
 /// Keeps a tap off the wrong request: a vote closes an ask, so its row goes
 /// and the next one's buttons slide under the thumb.
 #[derive(Default)]
 pub(crate) struct VoteHold {
-    /// The strip's rows as last drawn.
-    rows: Vec<String>,
+    /// What places the strip's buttons, as last drawn: the error above it,
+    /// each row's id and vote counts.
+    drawn: (Option<String>, Vec<(String, Vec<u32>)>),
     until: Option<Instant>,
 }
 
 impl Engine {
-    /// The first screen, as the phone draws it at `at`: when its rows
-    /// changed, votes wait ([`VoteHold`]).
+    /// The first screen, as the phone draws it at `at`: when its buttons
+    /// moved, votes wait ([`VoteHold`]).
     fn control_screen(&mut self, at: Instant) -> ControlOverview {
         let o = overview(
             &self.control,
@@ -825,9 +826,12 @@ impl Engine {
             &today(),
             now(),
         );
-        if !o.requests.iter().map(|r| &r.id).eq(&self.vote_hold.rows) {
+        let votes = |r: &ControlRequest| r.actions.iter().map(|a| a.votes).collect();
+        let rows = o.requests.iter().map(|r| (r.id.clone(), votes(r)));
+        let drawn = (o.error.clone(), rows.collect());
+        if drawn != self.vote_hold.drawn {
             self.vote_hold = VoteHold {
-                rows: o.requests.iter().map(|r| r.id.clone()).collect(),
+                drawn,
                 until: Some(at + VOTE_HOLD),
             };
         }
@@ -913,7 +917,7 @@ impl Engine {
             .map_err(BuzzError::Failed)?;
         if self.vote_hold.until.is_some_and(|t| at < t) {
             return Err(BuzzError::Failed(
-                "tap ignored: the list just changed".into(),
+                "tap ignored: too soon after a vote or a change".into(),
             ));
         }
         let a = n.actions[i].clone();
@@ -964,6 +968,12 @@ impl Client {
         self.engine.lock().unwrap().control_screen(Instant::now())
     }
 
+    /// Another Control page came up, its buttons where others were: votes
+    /// wait a second ([`VoteHold`]).
+    pub fn hold_votes(&self) {
+        self.engine.lock().unwrap().vote_hold.until = Some(Instant::now() + VOTE_HOLD);
+    }
+
     /// A topic's notes, newest day first, then by source.
     pub fn control_days(&self, topic: String) -> Vec<ControlDay> {
         days(&self.engine.lock().unwrap().control, &topic)
@@ -992,7 +1002,7 @@ impl Client {
 
     /// Vote for a request's action: its declared emoji as a reaction. Errs
     /// at once when you can't (closed, not an approver, voted already, or
-    /// within a second of a vote or a change in the strip's rows);
+    /// within a second of a vote or a move of the buttons);
     /// how the send went comes as a notice.
     pub fn control_vote(&self, note: String, action: u32) -> Result<(), BuzzError> {
         self.engine
@@ -1651,8 +1661,8 @@ mod tests {
     }
 
     /// A vote closes an ask and the next one's buttons slide under the
-    /// thumb: for a second no request takes a vote, nor after the rows
-    /// changed on their own.
+    /// thumb: for a second no request takes a vote, nor after they
+    /// moved on their own.
     #[test]
     fn a_double_tap_cannot_answer_the_next_ask() {
         let mut e = crate::tests::engine();
@@ -1677,7 +1687,7 @@ mod tests {
         let id = |i: usize| asks[i].id.to_hex();
         let held = |r: Result<(), BuzzError>| {
             assert!(
-                matches!(r, Err(BuzzError::Failed(m)) if m == "tap ignored: the list just changed")
+                matches!(r, Err(BuzzError::Failed(m)) if m == "tap ignored: too soon after a vote or a change")
             )
         };
         let ms = Duration::from_millis;
@@ -1702,7 +1712,17 @@ mod tests {
         e.on_control_live(&ask(&me, NOW + 4));
         e.control_screen(t + ms(2000));
         held(e.vote(&id(0), 0, t + ms(2300)));
-        assert!(e.vote(&id(0), 0, t + ms(3000)).is_ok());
+        // So does an error drawn above them, and a vote the relay refused.
+        e.control.error = Some("no".into());
+        e.control_screen(t + ms(4000));
+        held(e.vote(&id(0), 0, t + ms(4999)));
+        assert!(e.vote(&id(0), 0, t + ms(5000)).is_ok());
+        e.control_screen(t + ms(5010));
+        let v = buzz_sdk::build_reaction(asks[0].id, "👎").unwrap();
+        let v = e.relay.sign(v).unwrap();
+        e.on_voted(&v, "no".into(), Err(anyhow::anyhow!("relay rejected")));
+        e.control_screen(t + ms(7000));
+        held(e.vote(&id(0), 0, t + ms(7999)));
     }
 
     #[test]
