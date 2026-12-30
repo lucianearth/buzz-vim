@@ -123,7 +123,7 @@ pub struct ControlRequest {
     /// None for any other request.
     pub how: Option<String>,
     /// Where an ask came from ([`Note::source_link`]), so where an answer in
-    /// words goes; None when there is nothing to open.
+    /// words goes; None: a tap opens the note.
     pub link: Option<String>,
     /// "open", "closed", "superseded" (a newer note for its day and source
     /// replaced it; not votable), or "?" when it has none.

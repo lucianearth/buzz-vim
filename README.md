@@ -126,7 +126,7 @@ the new thread in #quick, where the answer comes.
 The control chip, last in the tab row after routing, is the terminal's cockpit (`C` then `c`) in the same
 ops-cockpit style, from the same core: every open request on top in an amber card (hurting asks first, then
 newest first, fyi asks last; the terminal shows the first 3), each headed by its topic (an ask by its channel's
-name) with what it asks, how to answer (a tap opens the message the ask came from, in its thread; any other request's note) and a button per declared action (outlined, filled once you have voted it; a tap reacts with that action's emoji, which is the vote; a dim button says why you can't vote it),
+name) with what it asks, how to answer (a tap opens the message the ask came from, in the channel or its thread; any other request's note) and a button per declared action (outlined, filled once you have voted it; a tap reacts with that action's emoji, which is the vote; a dim button says why you can't vote it),
 a tile per topic (status color and glyph, the worst note's line, a 14-day sparkline of the topic's key
 metric), the newest hooks note's gauges (value, baseline, delta in its tone, 14 days) and its seats. A tile
 opens the topic's days, a day its note (the hooks note has its status by day, gauges, trend charts and
