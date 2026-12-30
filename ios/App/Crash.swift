@@ -6,7 +6,7 @@ import os
 /// Crash self-reporting. Everything lives under Documents/crash, which the
 /// Files app shows (On My iPhone › Buzz Vim), so a report can be shared by
 /// hand when the app dies before it can post one. `live/` is this run's:
-/// `running` (set in the foreground, so still there after a crash or kill),
+/// `running` (set once active, so still there after a crash or kill),
 /// `crumbs` (the last 60 breadcrumbs) and `panic.txt` (Rust). `pending/<uuid>/` holds reports waiting to be
 /// posted. MetricKit hands over crash and hang diagnostics on the launch
 /// after they happen, and exit-reason counts once a day; each payload
@@ -35,9 +35,15 @@ final class Crash: NSObject, MXMetricManagerSubscriber {
         // background: that isn't a crash either.
         NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification,
                                                object: nil, queue: .main) { [weak self] _ in self?.background() }
-        // The app only launches in the foreground; the first scene phase
-        // change may not come.
-        active()
+        // Every activation, the launch's included. Not at launch itself: a
+        // push that starts the asks' Live Activity launches the app in the
+        // background, where it never goes to the background, and iOS ending
+        // it there is no crash. One before the app is active is MetricKit's
+        // to report.
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                                               object: nil, queue: .main) { [weak self] _ in self?.active() }
+        // Over the last run's crumbs: a panic in the background reports these.
+        crumb("launch")
     }
 
     /// Last run's files become a report when it ended in the foreground
