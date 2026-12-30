@@ -25,7 +25,6 @@ struct BuzzVimApp: App {
                 model.client?.flush()
                 model.saveContext()
             case .active:
-                Crash.shared.active()
                 Push.shared.retryStop()
                 model.client?.setVisible(visible: true)
                 model.client?.resume()

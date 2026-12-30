@@ -956,7 +956,8 @@ pub const FLOW_TRENDS: &[Trend] = &[
 pub const FLAG_PCT: f64 = 20.0;
 /// A hooks metric this much worse than its baseline is drawn as a page.
 pub const PAGE_PCT: f64 = 50.0;
-/// Open requests the overview's strip shows (and j k can pick).
+/// Open requests the terminal overview's strip shows (and j k can pick);
+/// the phone's lists them all.
 pub const STRIP_MAX: usize = 3;
 /// Days in an overview sparkline, today included.
 pub const SPARK_DAYS: usize = 14;
@@ -1483,12 +1484,16 @@ impl Board {
         v
     }
 
-    /// The open requests on lucian's card, newest first: open
-    /// ([`Board::open_requests`]) and not hidden by the ask manager
-    /// ([`Board::hidden`]). The Control strip and the Needs rows read these.
+    /// The open requests on lucian's card: open ([`Board::open_requests`])
+    /// and not hidden by the ask manager ([`Board::hidden`]). By level
+    /// (hurting first, fyi last; a request that is no ask counts as
+    /// waiting), then newest first. The Control strips and the Needs rows
+    /// read these.
     pub fn card_requests(&self) -> Vec<&Note> {
         let mut v = self.open_requests();
         v.retain(|n| !self.hidden(n));
+        // Newest first already; the sort is stable.
+        v.sort_by_key(|n| std::cmp::Reverse(n.ask_level().unwrap_or(AskLevel::Waiting)));
         v
     }
 

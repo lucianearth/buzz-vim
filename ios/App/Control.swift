@@ -50,7 +50,10 @@ struct ControlView: View {
         .clipped()
         // A tap on an ask's alert or the asks' card lands on the overview's open asks.
         .onChange(of: model.controlTaps) { _, _ in path = [] }
+        // Buttons may come up under a second tap (a double tap on back).
+        .onChange(of: path) { _, _ in client.holdVotes() }
         .onAppear {
+            client.holdVotes()
             // Once per page; pull down to read it again.
             if !asked {
                 asked = true
@@ -88,7 +91,9 @@ struct ControlView: View {
                     .padding(.top, 40)
                 }
                 if !o.requests.isEmpty {
-                    RequestStrip(client: client, requests: o.requests, more: o.moreRequests) { go(.note($0)) }
+                    RequestStrip(client: client, requests: o.requests) { r in
+                        if let l = r.link { open(l) } else { go(.note(r.id)) }
+                    }
                 }
                 TileGrid(tiles: o.tiles) { go(.topic($0)) }
                 if let hooks = o.hooks {
@@ -171,27 +176,24 @@ private struct Card: ViewModifier {
 
 // MARK: - open requests
 
-/// The amber strip on top: each open request, what it asks, a button per
-/// declared action (its emoji is the vote), the approvers and its age.
+/// The amber strip on top: every open request, what it asks and how to
+/// answer, a button per declared action (its emoji is the vote), the
+/// approvers and its age. A tap on the words opens the message an ask
+/// came from, in the channel or its thread; any other request's note.
 private struct RequestStrip: View {
     let client: Client
     let requests: [ControlRequest]
-    let more: UInt32
-    let openNote: (String) -> Void
+    let open: (ControlRequest) -> Void
     @Environment(\.theme) private var theme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("OPEN REQUESTS · \(requests.count + Int(more))")
+        // Lazy: every poke from Rust redraws this, so only the rows on screen.
+        LazyVStack(alignment: .leading, spacing: 14) {
+            Text("OPEN REQUESTS · \(requests.count)")
                 .font(.textBold)
                 .foregroundStyle(theme.warn)
             ForEach(requests, id: \.id) { r in
-                RequestBlock(client: client, request: r, openNote: openNote)
-            }
-            if more > 0 {
-                Text("+\(more) more open: on their topic tiles")
-                    .font(.small)
-                    .foregroundStyle(theme.faint)
+                RequestBlock(client: client, request: r) { open(r) }
             }
         }
         .padding(.leading, 6)
@@ -205,11 +207,11 @@ private struct RequestStrip: View {
 }
 
 /// One request: its line, its buttons, who may vote and how old it is.
-/// `openNote` nil when it is already the note on screen.
+/// `open` nil when it is already the note on screen, whose summary says how.
 private struct RequestBlock: View {
     let client: Client
     let request: ControlRequest
-    var openNote: ((String) -> Void)? = nil
+    var open: (() -> Void)? = nil
     @Environment(Model.self) private var model
     @Environment(\.theme) private var theme
 
@@ -218,17 +220,32 @@ private struct RequestBlock: View {
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 4) {
                 // An ask by its channel ("#alerts"), not its topic "ask".
-                Text("\(r.channel ?? r.topic) · \(r.day) · \(r.source)")
-                    .font(.small)
-                    .foregroundStyle(theme.muted)
-                    .lineLimit(1)
+                HStack {
+                    Text("\(r.channel ?? r.topic) · \(r.day) · \(r.source)")
+                        .foregroundStyle(theme.muted)
+                    if open != nil {
+                        Spacer()
+                        Text("open ›")
+                            .foregroundStyle(theme.faint)
+                            .layoutPriority(1)
+                    }
+                }
+                .font(.small)
+                .lineLimit(1)
+                // Room for any real ask; a field may hold 2000 characters.
                 Text(r.line)
                     .font(.text)
                     .foregroundStyle(theme.text)
-                    .lineLimit(3)
+                    .lineLimit(8)
+                if open != nil, let how = r.how {
+                    Text(how)
+                        .font(.small)
+                        .foregroundStyle(theme.muted)
+                        .lineLimit(8)
+                }
             }
             .contentShape(Rectangle())
-            .onTapGesture { openNote?(r.id) }
+            .onTapGesture { open?() }
             if r.status == "open" {
                 // Wraps to a second row when the actions don't fit.
                 ViewThatFits(in: .horizontal) {
