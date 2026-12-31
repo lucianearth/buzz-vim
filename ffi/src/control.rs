@@ -845,7 +845,7 @@ impl Engine {
     }
 
     fn open_request_count(&self) -> Option<u32> {
-        (self.visible && self.conn == crate::Conn::Online && self.control_fresh)
+        (self.conn == crate::Conn::Online && self.control_fresh)
             .then(|| self.control.card_requests().len() as u32)
     }
 
@@ -853,7 +853,8 @@ impl Engine {
     pub(crate) fn load_control(&mut self) {
         self.control_open = true;
         self.control_fresh = false;
-        self.control_tail(&[]);
+        // Reactions stay followed while the read runs, or if it fails.
+        self.control_tail(&self.control.reaction_targets());
         if self.control_loading {
             self.control_again = true;
             return;
@@ -996,8 +997,8 @@ impl Client {
     }
 
     /// How many open requests there are (OPEN REQUESTS), for the icon's
-    /// badge; None while the app is not in front, offline or still reading
-    /// #control, when ask-push's pushed count is the one to show.
+    /// badge; None while offline or still reading #control, when ask-push's
+    /// pushed count is the one to show.
     pub fn open_request_count(&self) -> Option<u32> {
         self.engine.lock().unwrap().open_request_count()
     }
@@ -1787,9 +1788,6 @@ mod tests {
         e.conn = crate::Conn::Offline;
         assert_eq!(e.open_request_count(), None);
         e.conn = crate::Conn::Online;
-        e.visible = false;
-        assert_eq!(e.open_request_count(), None, "a background wake");
-        e.visible = true;
 
         // Back in front, or online again: not the old count, however long
         // the reload takes, nor what a read from before then answers.

@@ -108,6 +108,7 @@ final class Model {
             do { try self.start(relay: relay, secret: secret, authTag: authTag) } catch {
                 NSLog("buzz-vim: %@ failed: %@", what, "\(error)")
                 Crash.shared.notLoggedIn()
+                self.resetBadge()
             }
         }
         guard Crash.shared.hasPending else { return go() }
@@ -242,6 +243,10 @@ final class Model {
     /// The icon's badge as this app last set it since it came to the front.
     @ObservationIgnored private var badge: UInt32?
 
+    /// The app is in front (BuzzVimApp): only then does it set the badge; a
+    /// background wake leaves it to ask-push.
+    @ObservationIgnored var inFront = false
+
     /// Set the badge anew at the next count, as ask-push may have moved it.
     /// Logged out there is none, and ask-push doesn't know we are.
     func resetBadge() {
@@ -261,7 +266,7 @@ final class Model {
 
     func bump() {
         version &+= 1
-        setBadge(client?.openRequestCount())
+        if inFront { setBadge(client?.openRequestCount()) }
         if let c = client, !mine.isEmpty {
             let pending = Set(c.unconfirmed())
             for id in mine where !pending.contains(id) {
