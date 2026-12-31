@@ -229,8 +229,7 @@ async fn run(
                                 sync.load_needs(&app.store, &app.checklists.trust.owner);
                                 // Votes and answers missed while offline.
                                 if app.control.loaded {
-                                    let ch = app.control.channel.clone();
-                                    sync.load_control(&ch);
+                                    sync.load_control(&app.control);
                                 }
                             }
                             was_online = true;
@@ -468,8 +467,7 @@ fn handle(app: &mut App, sync: &mut Sync, msg: Msg, restore_active: &mut Option<
             sync.load_needs(&app.store, &app.checklists.trust.owner);
             // The open asks are needs rows: read #control from the start.
             if !app.control.loaded {
-                let ch = app.control.channel.clone();
-                sync.load_control(&ch);
+                sync.load_control(&app.control);
             }
         }
         Msg::Channels(Err(e)) => app.say(format!("couldn't load channels: {e}")),
