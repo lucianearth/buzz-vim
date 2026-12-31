@@ -18,18 +18,31 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     func authorize() {
         let c = UNUserNotificationCenter.current()
         c.delegate = self
-        c.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        c.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in
+            // A count set before the answer didn't take.
+            DispatchQueue.main.async { self.model?.resetBadge() }
+        }
     }
 
     /// Quiet while the app is open (lucian, 2026-10-21): no banner, no sound;
     /// it lands in Notification Center, and the tab's 🚩 and the bell show it.
     /// A hurting ask's alert still shows: prod is hurting. A waiting ask's
-    /// says so in `level`. The badge is the app's own while open (Model).
+    /// says so in `level`. A pushed badge counts only while the app has no
+    /// count of its own (Model.setBadge); a push of the badge alone lists nothing.
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        let info = notification.request.content.userInfo
+        let content = notification.request.content
+        let info = content.userInfo
         let hurting = Alerts.ask(info) != nil && info["level"] as? String != "waiting"
-        completionHandler(hurting ? [.banner, .sound, .list] : [.list])
+        let badgeOnly = content.title.isEmpty && content.body.isEmpty
+        let show: UNNotificationPresentationOptions = badgeOnly ? [] : hurting ? [.banner, .sound, .list] : [.list]
+        DispatchQueue.main.async {
+            guard let m = self.model, let c = m.client, c.openRequestCount() == nil else {
+                return completionHandler(show)
+            }
+            m.resetBadge()
+            completionHandler(show.union(.badge))
+        }
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,

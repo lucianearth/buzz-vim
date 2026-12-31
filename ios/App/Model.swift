@@ -242,11 +242,15 @@ final class Model {
     /// The icon's badge as this app last set it since it came to the front.
     @ObservationIgnored private var badge: UInt32?
 
-    /// In front again: set the badge anew, as ask-push may have moved it.
-    func resetBadge() { badge = nil }
+    /// Set the badge anew at the next count, as ask-push may have moved it.
+    /// Logged out there is none, and ask-push doesn't know we are.
+    func resetBadge() {
+        badge = nil
+        if client == nil && !reporting { setBadge(0) }
+    }
 
-    /// The OPEN REQUESTS count on the icon. ask-push keeps it while the app
-    /// is closed; what this app has just read is fresher.
+    /// The OPEN REQUESTS count on the icon; nil (closed, offline, reading)
+    /// leaves the one ask-push set.
     private func setBadge(_ n: UInt32?) {
         guard let n, n != badge else { return }
         badge = n

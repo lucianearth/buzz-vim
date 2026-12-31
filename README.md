@@ -170,7 +170,7 @@ Asks also come to the phone from aei's own sender (`host/ask-push.py` on infra-b
 - One ordinary alert for new waiting asks (`ask`, `level: waiting`, no receipt): a tap opens the Control chip, and
   while the app is open it goes to Notification Center only. An fyi ask sends none.
 - The icon's badge, the OPEN REQUESTS count (fyi asks and an offered upgrade too): ask-push pushes it, silently when
-  only the count moved, and the app sets it itself while it is open and online (`openRequestCount`).
+  only the count moved, and the app sets it itself while it is open and has just read #control (`openRequestCount`).
 - The app posts its tokens (APNs device token, push-to-start, the live activity's) and the extension its
   receipts as `json alert-app` messages in #buzz-alerts-app (`ALERT_APP_CHANNEL` in `ios/project.yml`,
   the sender's `ASK_PUSH_CHANNEL`), signed by the logged-in key. The device token is the same one enrolled

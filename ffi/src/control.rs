@@ -845,20 +845,30 @@ impl Engine {
     }
 
     fn open_request_count(&self) -> Option<u32> {
-        let b = &self.control;
-        (self.conn == crate::Conn::Online && b.loaded && b.error.is_none())
-            .then(|| b.card_requests().len() as u32)
+        (self.visible && self.conn == crate::Conn::Online && self.control_fresh)
+            .then(|| self.control.card_requests().len() as u32)
     }
 
     /// The control channel's history and its live tail.
     pub(crate) fn load_control(&mut self) {
         self.control_open = true;
-        let channel = self.control.channel.clone();
+        self.control_fresh = false;
         self.control_tail(&[]);
+        if self.control_loading {
+            self.control_again = true;
+            return;
+        }
+        self.control_loading = true;
+        let channel = self.control.channel.clone();
         let r = self.relay.clone();
         let at = now();
         self.spawn(async move {
-            let result = control::fetch(&r, &channel, at).await;
+            let ch = channel.clone();
+            // Its own task: a panic still ends the load (`control_loading`).
+            let result = crate::RT
+                .spawn(async move { control::fetch(&r, &ch, at).await })
+                .await
+                .unwrap_or_else(|e| Err(e.into()));
             Msg::Control { channel, result }
         });
     }
@@ -880,6 +890,8 @@ impl Engine {
         if channel != self.control.channel {
             return;
         }
+        self.control_loading = false;
+        self.control_fresh = result.is_ok();
         match result {
             Ok((evs, _)) => {
                 let mut want = vec![];
@@ -902,6 +914,9 @@ impl Engine {
                 self.control.loaded = true;
                 self.control.error = Some(e.to_string());
             }
+        }
+        if std::mem::take(&mut self.control_again) {
+            self.load_control();
         }
     }
 
@@ -981,8 +996,8 @@ impl Client {
     }
 
     /// How many open requests there are (OPEN REQUESTS), for the icon's
-    /// badge; None while #control is not read or the relay is away, when
-    /// ask-push's pushed count is the fresher one.
+    /// badge; None while the app is not in front, offline or still reading
+    /// #control, when ask-push's pushed count is the one to show.
     pub fn open_request_count(&self) -> Option<u32> {
         self.engine.lock().unwrap().open_request_count()
     }
@@ -1763,13 +1778,30 @@ mod tests {
                 &open,
             ));
         }
+        let read = |e: &mut Engine| e.on_control(CH.into(), Ok(Default::default()));
         e.conn = crate::Conn::Online;
         assert_eq!(e.open_request_count(), None, "not read yet");
-        e.control.loaded = true;
+        read(&mut e);
         assert_eq!(e.open_request_count(), Some(3));
         assert_eq!(e.control_screen(Instant::now()).requests.len(), 3);
         e.conn = crate::Conn::Offline;
         assert_eq!(e.open_request_count(), None);
+        e.conn = crate::Conn::Online;
+        e.visible = false;
+        assert_eq!(e.open_request_count(), None, "a background wake");
+        e.visible = true;
+
+        // Back in front, or online again: not the old count, however long
+        // the reload takes, nor what a read from before then answers.
+        e.load_control();
+        assert_eq!(e.open_request_count(), None, "reading");
+        e.load_control();
+        read(&mut e);
+        assert_eq!(e.open_request_count(), None, "a read from before");
+        read(&mut e);
+        assert_eq!(e.open_request_count(), Some(3));
+        e.on_control(CH.into(), Err(anyhow::anyhow!("no")));
+        assert_eq!(e.open_request_count(), None, "couldn't read it");
     }
 
     #[test]
