@@ -2147,16 +2147,20 @@ mod tests {
     }
 
     /// No answer to a vote: no second one until #control, read again, says
-    /// whether the relay has it.
+    /// whether the relay has it: the same person's, on the same request.
     #[test]
     fn a_vote_with_no_answer_is_settled_by_a_read() {
-        for stored in [true, false] {
+        let (me, other) = (nostr::Keys::generate(), nostr::Keys::generate());
+        let vote = |keys: &nostr::Keys, on: &str| {
+            nostr::EventBuilder::new(nostr::Kind::Reaction, "👍")
+                .tags([nostr::Tag::parse(["e", on]).unwrap()])
+                .sign_with_keys(keys)
+                .unwrap()
+        };
+        for case in ["stored", "nothing", "another request", "another person"] {
             let (mut app, _) = fixture();
             let n = app.control.open_requests()[0].clone();
-            let v = nostr::EventBuilder::new(nostr::Kind::Reaction, "👍")
-                .tags([nostr::Tag::parse(["e", n.id.as_str()]).unwrap()])
-                .sign_with_keys(&nostr::Keys::generate())
-                .unwrap();
+            let v = vote(&me, &n.id);
             app.control_sending.insert(n.id.clone());
             app.actions.clear();
             let before = std::time::Instant::now();
@@ -2166,20 +2170,21 @@ mod tests {
             // A read begun before that can't tell.
             app.control_settle(&[], before);
             assert!(app.control_sending.contains(&n.id));
-            let read: &[_] = if stored {
-                std::slice::from_ref(&v)
-            } else {
-                &[]
+            let read = match case {
+                "stored" => vec![v.clone()],
+                "another request" => vec![vote(&me, &"ab".repeat(32))],
+                "another person" => vec![vote(&other, &n.id)],
+                _ => vec![],
             };
-            app.control_settle(read, std::time::Instant::now());
+            app.control_settle(&read, std::time::Instant::now());
             assert!(app.control_sending.is_empty() && app.control_unsure.is_empty());
             let said = app.status.as_ref().unwrap().0.clone();
-            let want = if stored {
+            let want = if case == "stored" {
                 "voted approve 👍"
             } else {
                 "vote not sent: timed out"
             };
-            assert_eq!(said, want);
+            assert_eq!(said, want, "{case}");
         }
     }
 

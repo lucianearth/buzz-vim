@@ -685,6 +685,11 @@ mod tests {
 
     /// A relay that answers every request with `body` (HTTP 200).
     async fn answering(body: &'static str) -> super::Relay {
+        answering_status("200 OK", body).await
+    }
+
+    /// The same, with another HTTP status.
+    async fn answering_status(status: &'static str, body: &'static str) -> super::Relay {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
@@ -693,7 +698,7 @@ mod tests {
                 let mut buf = vec![0u8; 1 << 16];
                 let _ = c.read(&mut buf).await;
                 let r = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = c.write_all(r.as_bytes()).await;
@@ -757,6 +762,23 @@ mod tests {
         assert!(super::refused(&r.publish(&react(&r)).await.unwrap_err()));
         let r = super::Relay::new("http://127.0.0.1:1", Keys::generate(), None).unwrap();
         assert!(!super::refused(&r.publish(&react(&r)).await.unwrap_err()));
+    }
+
+    /// A 4xx is the relay's no; a 5xx may have stored the event anyway.
+    #[tokio::test]
+    async fn a_4xx_is_a_refusal_and_a_5xx_is_not() {
+        for (status, no) in [
+            ("400 Bad Request", true),
+            ("403 Forbidden", true),
+            ("500 Internal Server Error", false),
+            ("503 Service Unavailable", false),
+        ] {
+            let r = answering_status(status, r#"{"error":"no"}"#).await;
+            let err = r.publish(&signed(&r)).await.expect_err(status);
+            // The answer itself, not a failed connection.
+            assert!(err.to_string().contains(status), "{status}: {err}");
+            assert_eq!(super::refused(&err), no, "{status}: {err}");
+        }
     }
 
     /// A 2xx that doesn't say `accepted` leaves it open.
