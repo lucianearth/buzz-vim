@@ -156,10 +156,9 @@ launch or foreground: the gateway forgets the relay key, and no new lease goes o
 Asks also come to the phone from aei's own sender (`host/ask-push.py` on infra-box, its own APNs key, topic
 `com.lucianhymer.buzzvim`), the alert half that used to be the separate Buzz Alerts app (folded in
 2026-12-09):
-- A Live Activity and Dynamic Island (`ios/AlertsWidget`, the `AlertsWidget` extension) in the color of
-  the highest open ask level: a state and a count, no buttons ("Nothing needs you", "N waiting on you",
-  "Prod hurting"), and under it the newest open ask's line (content-state `{level, count, latest}`;
-  `latest` is optional, at most two lines shown, on the Lock Screen and the expanded island only); tapping
+- A Live Activity and Dynamic Island (`ios/AlertsWidget`, the `AlertsWidget` extension), up only while a hurting
+  ask is open: "Prod hurting" in red, no buttons, and under it the newest hurting ask's line (content-state
+  `{level, count, latest}`; `count` is how many hurt, shown in the island; `latest` at most two lines); tapping
   it opens the app on the Control chip (`buzzvim://control`, the app's URL scheme). Past the stale-date the sender sets on every start
   and update (now + 1 h, refreshed every 15 min while it runs) it turns grey and reads "Feed stale" without the ask's line, and the compact and minimal Dynamic Island show the stale glyph (exclamationmark.arrow.circlepath) instead of the count. The sender starts it with
   push-to-start and updates it on the activity's own token (topic
@@ -168,6 +167,10 @@ Asks also come to the phone from aei's own sender (`host/ask-push.py` on infra-b
   requests on top (lucian 5a32d06c). They carry `ask` and
   `push_id`; that is how the notification extension tells them from the gateway's content-free wakes.
   For these it changes nothing and posts the delivery receipt.
+- One ordinary alert for new waiting asks (`ask`, `level: waiting`, no receipt): a tap opens the Control chip, and
+  while the app is open it goes to Notification Center only. An fyi ask sends none.
+- The icon's badge, the OPEN REQUESTS count (fyi asks and an offered upgrade too): ask-push pushes it, silently when
+  only the count moved, and the app sets it itself while it is open and online (`openRequestCount`).
 - The app posts its tokens (APNs device token, push-to-start, the live activity's) and the extension its
   receipts as `json alert-app` messages in #buzz-alerts-app (`ALERT_APP_CHANNEL` in `ios/project.yml`,
   the sender's `ASK_PUSH_CHANNEL`), signed by the logged-in key. The device token is the same one enrolled
@@ -180,7 +183,7 @@ Asks also come to the phone from aei's own sender (`host/ask-push.py` on infra-b
   no longer flags or shows there, nor in the ask topic's days (`needs.rs`, `control.rs`, the sender's
   `Board.open_asks`).
 `ios/run-sim.sh` with `BUZZ_ALERTS_DEMO=1` runs the Live Activity locally on the simulator (hurting,
-then waiting, then ended, 30 s apart): `simctl push` can't start one.
+then ended 30 s later): `simctl push` can't start one.
 
 ## Operator loop settings
 

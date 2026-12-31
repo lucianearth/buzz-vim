@@ -6,12 +6,14 @@ import UserNotifications
 /// The alert half of Buzz Vim (checklist d2b68f40, folded in from the
 /// separate Buzz Alerts app). aei's host/ask-push.py on infra-box pushes
 /// to this app with its own APNs key (APNS_TOPIC = this bundle id):
-/// - a Live Activity of the open asks (AlertsWidget), started by
+/// - a Live Activity while a hurting ask is open (AlertsWidget), started by
 ///   push-to-start and updated with its own push token;
 /// - Time Sensitive alerts for hurting asks, carrying `ask` and `push_id`
 ///   (NotificationService posts the receipt; the gateway's content-free
 ///   wakes carry none of these). No buttons: a tap opens the Control tab
 ///   (`Notifier`), where lucian answers it (lucian 5a32d06c).
+/// - one ordinary alert per new waiting ask (`ask`, `level: waiting`, no
+///   receipt), and the icon's badge: the count of open requests.
 /// The open asks themselves are tab 0's ask rows (core needs.rs).
 enum Alerts {
     /// At launch, before `didFinishLaunching` returns, so a tap on a

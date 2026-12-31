@@ -25,6 +25,7 @@ struct BuzzVimApp: App {
                 model.client?.flush()
                 model.saveContext()
             case .active:
+                model.resetBadge()
                 Push.shared.retryStop()
                 model.client?.setVisible(visible: true)
                 model.client?.resume()

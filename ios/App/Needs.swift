@@ -13,19 +13,23 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     static let shared = Notifier()
     weak var model: Model?
 
+    /// Asked at every login, so a phone that allowed alerts and sounds
+    /// (build 68 and before) is asked for the badge too.
     func authorize() {
         let c = UNUserNotificationCenter.current()
         c.delegate = self
-        c.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        c.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
     /// Quiet while the app is open (lucian, 2026-10-21): no banner, no sound;
     /// it lands in Notification Center, and the tab's 🚩 and the bell show it.
-    /// A hurting ask's alert still shows: prod is hurting.
+    /// A hurting ask's alert still shows: prod is hurting. A waiting ask's
+    /// says so in `level`. The badge is the app's own while open (Model).
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        let ask = Alerts.ask(notification.request.content.userInfo) != nil
-        completionHandler(ask ? [.banner, .sound, .list] : [.list])
+        let info = notification.request.content.userInfo
+        let hurting = Alerts.ask(info) != nil && info["level"] as? String != "waiting"
+        completionHandler(hurting ? [.banner, .sound, .list] : [.list])
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,

@@ -7,10 +7,9 @@ struct AlertsWidgets: WidgetBundle {
     var body: some Widget { AskActivity() }
 }
 
-/// The Lock Screen card, in the highest open level's color: a state and a
-/// count, no buttons ("Nothing needs you", "N waiting on you", "Prod
-/// hurting"), and under it the newest open ask's line when the sender sends
-/// one. Tapping the card or the island opens Buzz Vim on its Control tab
+/// The Lock Screen card, up only while a hurting ask is open: "Prod hurting"
+/// in red, no buttons, and under it the newest hurting ask's line. The
+/// island adds how many hurt. Tapping the card or the island opens Buzz Vim on its Control tab
 /// (`AskLink.control`), where every open ask is.
 /// The expanded Dynamic Island shows the same.
 ///
@@ -89,7 +88,7 @@ struct Card: View {
                     Image(systemName: stale ? staleGlyph : Level.glyph(level))
                         .font(.subheadline.bold())
                 }
-                Text(stale ? "Feed stale" : Level.headline(state.level, count: state.count))
+                Text(stale ? "Feed stale" : Level.headline(state.level))
                     .font(.headline).monospacedDigit().lineLimit(1)
                     .foregroundStyle(island ? Level.color(level) : .white)
                 Spacer(minLength: 0)
@@ -106,7 +105,7 @@ struct Card: View {
 #if DEBUG
 private extension AskAttributes.ContentState {
     static func preview(_ level: String) -> Self {
-        Self(level: level, count: 5, latest: "Approve the alerts card change before the 4pm TestFlight cut?")
+        Self(level: level, count: 5, latest: "relay 502s on wss://buzz: restart the gateway?")
     }
 }
 
@@ -114,7 +113,6 @@ private extension AskAttributes.ContentState {
     AskActivity()
 } contentStates: {
     AskAttributes.ContentState.preview("hurting")
-    AskAttributes.ContentState.preview("waiting")
     AskAttributes.ContentState(level: "none", count: 0)
 }
 
@@ -122,7 +120,6 @@ private extension AskAttributes.ContentState {
     AskActivity()
 } contentStates: {
     AskAttributes.ContentState.preview("hurting")
-    AskAttributes.ContentState.preview("waiting")
     AskAttributes.ContentState(level: "none", count: 0)
 }
 #endif

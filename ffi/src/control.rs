@@ -844,6 +844,12 @@ impl Engine {
         o
     }
 
+    fn open_request_count(&self) -> Option<u32> {
+        let b = &self.control;
+        (self.conn == crate::Conn::Online && b.loaded && b.error.is_none())
+            .then(|| b.card_requests().len() as u32)
+    }
+
     /// The control channel's history and its live tail.
     pub(crate) fn load_control(&mut self) {
         self.control_open = true;
@@ -972,6 +978,13 @@ impl Client {
 
     pub fn control_overview(&self) -> ControlOverview {
         self.engine.lock().unwrap().control_screen(Instant::now())
+    }
+
+    /// How many open requests there are (OPEN REQUESTS), for the icon's
+    /// badge; None while #control is not read or the relay is away, when
+    /// ask-push's pushed count is the fresher one.
+    pub fn open_request_count(&self) -> Option<u32> {
+        self.engine.lock().unwrap().open_request_count()
     }
 
     /// Another Control page came up, its buttons where others were: votes
@@ -1728,6 +1741,35 @@ mod tests {
         e.control.loaded = true;
         e.control_screen(t + ms(7000));
         held(e.vote(&last.id.to_hex(), 0, t + ms(7999)));
+    }
+
+    /// The badge is the strip's own count, and nothing until it is known.
+    #[test]
+    fn the_badge_counts_what_the_strip_lists() {
+        let k = Keys::generate();
+        let mut e = crate::tests::engine();
+        e.control = Board::new(CH);
+        let open = [vec![TAG_ACTION, "go", "👍"], vec![TAG_STATUS, "open"]];
+        for (i, level) in ["hurting", "waiting", "fyi"].into_iter().enumerate() {
+            let d = json!({"level": level, "what": "w", "do": "d", "cost": "c", "channel": CH, "link": "l"});
+            e.control.apply(&note_ev(
+                &k,
+                "ask",
+                "ask/1",
+                TODAY,
+                "t",
+                NOW + i as u64,
+                &d,
+                &open,
+            ));
+        }
+        e.conn = crate::Conn::Online;
+        assert_eq!(e.open_request_count(), None, "not read yet");
+        e.control.loaded = true;
+        assert_eq!(e.open_request_count(), Some(3));
+        assert_eq!(e.control_screen(Instant::now()).requests.len(), 3);
+        e.conn = crate::Conn::Offline;
+        assert_eq!(e.open_request_count(), None);
     }
 
     #[test]

@@ -3,6 +3,7 @@ import SwiftUI
 import UIKit
 import Observation
 import Security
+import UserNotifications
 
 /// The app's one piece of shared state: the Rust client and a version
 /// counter. Views read snapshots from the client in `body` and touch
@@ -139,6 +140,7 @@ final class Model {
         client?.flush()
         if let c = client { Push.shared.stop(c, relay: relay) }
         client = nil
+        setBadge(0)
         Crash.shared.signOut()
         Keychain.delete()
         Keychain.delete(account: "relay")
@@ -237,8 +239,25 @@ final class Model {
         }
     }
 
+    /// The icon's badge as this app last set it since it came to the front.
+    @ObservationIgnored private var badge: UInt32?
+
+    /// In front again: set the badge anew, as ask-push may have moved it.
+    func resetBadge() { badge = nil }
+
+    /// The OPEN REQUESTS count on the icon. ask-push keeps it while the app
+    /// is closed; what this app has just read is fresher.
+    private func setBadge(_ n: UInt32?) {
+        guard let n, n != badge else { return }
+        badge = n
+        UNUserNotificationCenter.current().setBadgeCount(Int(n)) { e in
+            if let e { NSLog("buzz-vim: badge: %@", "\(e)") }
+        }
+    }
+
     func bump() {
         version &+= 1
+        setBadge(client?.openRequestCount())
         if let c = client, !mine.isEmpty {
             let pending = Set(c.unconfirmed())
             for id in mine where !pending.contains(id) {
