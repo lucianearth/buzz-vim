@@ -2137,9 +2137,50 @@ mod tests {
             .tags([nostr::Tag::parse(["e", id.as_str()]).unwrap()])
             .sign_with_keys(&keys)
             .unwrap();
-        app.control_voted(&v, "approve", Err(anyhow::anyhow!("relay rejected: no")));
+        app.control_voted(
+            &v,
+            "approve",
+            Err(buzz_vim_core::relay::Refused("relay rejected: no".into()).into()),
+        );
         key(&mut app, KeyCode::Char('1'));
         assert_eq!(app.mode, Mode::Vote);
+    }
+
+    /// No answer to a vote: no second one until #control, read again, says
+    /// whether the relay has it.
+    #[test]
+    fn a_vote_with_no_answer_is_settled_by_a_read() {
+        for stored in [true, false] {
+            let (mut app, _) = fixture();
+            let n = app.control.open_requests()[0].clone();
+            let v = nostr::EventBuilder::new(nostr::Kind::Reaction, "👍")
+                .tags([nostr::Tag::parse(["e", n.id.as_str()]).unwrap()])
+                .sign_with_keys(&nostr::Keys::generate())
+                .unwrap();
+            app.control_sending.insert(n.id.clone());
+            app.actions.clear();
+            let before = std::time::Instant::now();
+            app.control_voted(&v, "approve", Err(anyhow::anyhow!("timed out")));
+            assert!(matches!(app.actions[..], [Action::LoadControl]));
+            assert!(app.control_sending.contains(&n.id));
+            // A read begun before that can't tell.
+            app.control_settle(&[], before);
+            assert!(app.control_sending.contains(&n.id));
+            let read: &[_] = if stored {
+                std::slice::from_ref(&v)
+            } else {
+                &[]
+            };
+            app.control_settle(read, std::time::Instant::now());
+            assert!(app.control_sending.is_empty() && app.control_unsure.is_empty());
+            let said = app.status.as_ref().unwrap().0.clone();
+            let want = if stored {
+                "voted approve 👍"
+            } else {
+                "vote not sent: timed out"
+            };
+            assert_eq!(said, want);
+        }
     }
 
     #[test]

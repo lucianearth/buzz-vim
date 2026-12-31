@@ -103,6 +103,8 @@ pub enum Msg {
     /// note ids (for the live tail of reactions).
     Control {
         channel: String,
+        /// When the read began.
+        began: std::time::Instant,
         result: anyhow::Result<(Vec<Event>, Vec<String>)>,
     },
     /// `B`, step 1: the relay's newest map (or why not), and the edit.
@@ -496,10 +498,14 @@ impl Sync {
         self.control_tail(channel, &[]);
         let r = self.relay.clone();
         let channel = channel.to_string();
-        let at = now();
+        let (at, began) = (now(), std::time::Instant::now());
         self.spawn(async move {
             let result = control::fetch(&r, &channel, at).await;
-            Msg::Control { channel, result }
+            Msg::Control {
+                channel,
+                began,
+                result,
+            }
         });
     }
 
@@ -508,7 +514,7 @@ impl Sync {
     pub fn control_tail(&mut self, channel: &str, notes: &[String]) {
         let _ = self.live.send(Cmd::Sub {
             id: "control".into(),
-            filters: control::tail_filters(channel, notes, now()),
+            filters: control::tail_filters(channel, notes),
         });
     }
 

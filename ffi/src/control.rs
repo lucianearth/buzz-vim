@@ -8,6 +8,7 @@
 use std::time::{Duration, Instant};
 
 use buzz_vim_core::control::{self, Board, Gauge, Health, Note, Tone, Unit};
+use buzz_vim_core::relay::refused;
 use nostr::{Event, EventId};
 use serde_json::Value;
 
@@ -815,6 +816,17 @@ pub(crate) struct VoteHold {
     until: Option<Instant>,
 }
 
+/// A vote the relay gave no answer to.
+pub(crate) struct UnsureVote {
+    event: Event,
+    label: String,
+    why: String,
+}
+
+fn voted(label: &str, ev: &Event) -> String {
+    format!("voted {label} {}", ev.content)
+}
+
 impl Engine {
     /// The first screen, as the phone draws it at `at`: when its buttons
     /// moved, votes wait ([`VoteHold`]).
@@ -877,7 +889,7 @@ impl Engine {
     fn control_tail(&self, notes: &[String]) {
         self.sub(
             "control",
-            control::tail_filters(&self.control.channel, notes, now()),
+            control::tail_filters(&self.control.channel, notes),
         );
     }
 
@@ -893,8 +905,14 @@ impl Engine {
         }
         self.control_loading = false;
         self.control_fresh = result.is_ok();
+        // Whether this read began after the last vote in doubt (which asks
+        // for another when one is running).
+        let settles = !self.control_again;
         match result {
             Ok((evs, _)) => {
+                if settles {
+                    self.settle_votes(&evs);
+                }
                 let mut want = vec![];
                 for ev in &evs {
                     if self.control.apply(ev) {
@@ -912,6 +930,12 @@ impl Engine {
                 self.want_profiles(want);
             }
             Err(e) => {
+                if settles && let Some(v) = self.votes_unsure.last() {
+                    self.notices.push(format!(
+                        "can't tell if your vote {} was sent: {}",
+                        v.label, v.why
+                    ));
+                }
                 self.control.loaded = true;
                 self.control.error = Some(e.to_string());
             }
@@ -923,6 +947,10 @@ impl Engine {
 
     /// A live event on the control tail.
     pub(crate) fn on_control_live(&mut self, ev: &Event) {
+        if let Some(i) = self.votes_unsure.iter().position(|v| v.event.id == ev.id) {
+            let v = self.votes_unsure.remove(i);
+            self.notices.push(voted(&v.label, ev));
+        }
         if !self.control.apply(ev) {
             return;
         }
@@ -954,7 +982,8 @@ impl Engine {
             .map_err(anyhow::Error::from)
             .and_then(|b| self.relay.sign(b))?;
         // Counted at once, so a second tap is refused (one vote per
-        // request) and the buttons dim; taken back if the relay refuses.
+        // request) and the buttons dim; taken back if the relay refuses
+        // or turns out not to have it ([`Engine::on_voted`]).
         self.control.apply(&ev);
         self.vote_hold.until = Some(at + VOTE_HOLD);
         let r = self.relay.clone();
@@ -974,12 +1003,35 @@ impl Engine {
         match result {
             Ok(()) => {
                 self.control.apply(ev);
-                self.notices.push(format!("voted {label} {}", ev.content));
+                self.notices.push(voted(&label, ev));
             }
-            Err(e) => {
+            Err(e) if refused(&e) => {
                 self.control.forget_reaction(ev);
                 self.notices.push(format!("vote not sent: {e}"))
             }
+            // No answer: the relay may have it. It stays counted until
+            // #control, read again, says.
+            Err(e) => {
+                self.votes_unsure.push(UnsureVote {
+                    event: ev.clone(),
+                    label,
+                    why: e.to_string(),
+                });
+                self.load_control();
+            }
+        }
+    }
+
+    /// What the relay has decides the votes in doubt. Before `evs` are
+    /// folded in: they bring back the ones it stored.
+    fn settle_votes(&mut self, evs: &[Event]) {
+        for v in std::mem::take(&mut self.votes_unsure) {
+            self.control.forget_reaction(&v.event);
+            self.notices.push(if control::has_reaction(evs, &v.event) {
+                voted(&v.label, &v.event)
+            } else {
+                format!("vote not sent: {}", v.why)
+            });
         }
     }
 }
@@ -1636,7 +1688,7 @@ mod tests {
         e.on_voted(
             &v,
             "stage".into(),
-            Err(anyhow::anyhow!("relay rejected: no")),
+            Err(buzz_vim_core::relay::Refused("relay rejected: no".into()).into()),
         );
         assert_eq!(
             e.notices.last().map(String::as_str),
@@ -1687,12 +1739,184 @@ mod tests {
         e.on_voted(
             &v,
             "approve".into(),
-            Err(anyhow::anyhow!("relay rejected: no")),
+            Err(buzz_vim_core::relay::Refused("relay rejected: no".into()).into()),
         );
         let o = overview(&e.control, &me, &name, &chan, TODAY, NOW);
         let r = o.requests.iter().find(|r| r.id == id).unwrap();
         assert_eq!(r.actions[0].votes, 0);
         assert!(r.actions.iter().all(|a| a.blocked.is_none()));
+    }
+
+    /// What the relay of [`voted_on`] does with a vote.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Vote {
+        /// It has his reaction from before.
+        Duplicate,
+        /// Stored, then no answer: the connection ends.
+        Lost,
+        /// Stored, but a 502 comes back.
+        BadGateway,
+        /// No answer, and not stored.
+        Dropped,
+        /// As `Dropped`, and #control can't be read either.
+        Offline,
+        Refused,
+    }
+
+    /// An open ask (and another beside it), its 👍 tapped, and all that
+    /// follows with a relay that does `how`. The ask, and the engine.
+    fn voted_on(how: Vote) -> (String, Engine) {
+        use std::io::{Read, Write};
+        let mut e = crate::tests::engine();
+        let me = e.relay.keys.clone();
+        let bot = Keys::generate();
+        let d = json!({"level": "waiting", "what": "w", "do": "d", "cost": "c",
+            "channel": "2130646b-d6c8-4ec3-93e3-36f77bee1a37", "link": "l"});
+        let op = me.public_key().to_hex();
+        let tags = [
+            vec![TAG_ACTION, "yes", "👍"],
+            vec![TAG_APPROVER, &op],
+            vec![TAG_STATUS, "open"],
+        ];
+        let at = now() - 100;
+        let asks = [0, 1].map(|i| note_ev(&bot, "ask", "ask/1", TODAY, "t", at + i, &d, &tags));
+        let id = asks[0].id.to_hex();
+        let before = ev(&me, 7, "👍", &[vec!["e", &id]], at + 10);
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", server.local_addr().unwrap());
+        let notes = json!(asks);
+        std::thread::spawn(move || {
+            let mut stored = vec![];
+            for mut c in server.incoming().flatten() {
+                let (mut req, mut buf) = (vec![], [0u8; 1 << 14]);
+                let body = loop {
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    req.extend_from_slice(&buf[..n]);
+                    let s = String::from_utf8_lossy(&req);
+                    if let Some((_, b)) = s.split_once("\r\n\r\n")
+                        && let Ok(v) = serde_json::from_str::<Value>(b)
+                    {
+                        break v;
+                    }
+                    if n == 0 {
+                        break Value::Null;
+                    }
+                };
+                let (code, answer) = if req.starts_with(b"POST /events") {
+                    match how {
+                        Vote::Duplicate => {
+                            stored.push(json!(before));
+                            let m = "duplicate: reaction already exists";
+                            (200, json!({"accepted": false, "message": m}))
+                        }
+                        Vote::Refused => (200, json!({"accepted": false, "message": "blocked"})),
+                        Vote::BadGateway => {
+                            stored.push(body);
+                            (502, json!("bad gateway"))
+                        }
+                        Vote::Lost => {
+                            stored.push(body);
+                            continue;
+                        }
+                        Vote::Dropped | Vote::Offline => continue,
+                    }
+                } else {
+                    match body[0]["kinds"][0].as_u64() {
+                        Some(9) if how == Vote::Offline => (400, json!("no")),
+                        Some(9) => (200, notes.clone()),
+                        Some(7) => (200, json!(stored)),
+                        _ => (200, json!([])),
+                    }
+                };
+                let answer = answer.to_string();
+                let n = answer.len();
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 {code} x\r\ncontent-length: {n}\r\nconnection: close\r\n\r\n{answer}"
+                );
+            }
+        });
+        let _g = crate::RT.enter();
+        e.relay = buzz_vim_core::relay::Relay::new(&url, me, None).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        e.tx = tx;
+        e.conn = crate::Conn::Online;
+        e.on_control(CH.into(), Ok((asks.to_vec(), vec![])));
+        assert_eq!(e.open_request_count(), Some(2));
+        assert!(e.vote(&id, 0, Instant::now()).is_ok());
+        assert_eq!(e.open_request_count(), Some(1), "gone at the tap");
+        // Until the app has said how it went.
+        while e.notices.is_empty() || e.control_loading {
+            let m = async { tokio::time::timeout(Duration::from_secs(60), rx.recv()).await };
+            e.handle(crate::RT.block_on(m).unwrap().unwrap());
+        }
+        (id, e)
+    }
+
+    /// The open asks in the list, and the badge.
+    fn open_now(e: &mut Engine) -> (Vec<String>, Option<u32>) {
+        let o = e.control_screen(Instant::now());
+        let ids = o.requests.into_iter().map(|r| r.id).collect();
+        (ids, e.open_request_count())
+    }
+
+    /// lucian 8c2c086f: asks he had answered came back as open, and a tap
+    /// said "reaction already exists".
+    #[test]
+    fn a_vote_the_relay_already_has_counts_as_sent() {
+        let (id, mut e) = voted_on(Vote::Duplicate);
+        let (open, badge) = open_now(&mut e);
+        assert!(!open.contains(&id) && open.len() == 1 && badge == Some(1));
+        assert_eq!(e.notices, ["voted yes 👍"]);
+    }
+
+    #[test]
+    fn a_vote_with_no_answer_stays_when_the_relay_stored_it() {
+        for how in [Vote::Lost, Vote::BadGateway] {
+            let (id, mut e) = voted_on(how);
+            let (open, badge) = open_now(&mut e);
+            assert!(!open.contains(&id) && open.len() == 1 && badge == Some(1));
+            assert_eq!(e.notices, ["voted yes 👍"]);
+        }
+    }
+
+    #[test]
+    fn a_vote_with_no_answer_comes_back_when_the_relay_lacks_it() {
+        let (id, mut e) = voted_on(Vote::Dropped);
+        // Decided by a read of #control, not by the error alone.
+        assert!(e.control_open);
+        let (open, badge) = open_now(&mut e);
+        assert!(open.contains(&id) && open.len() == 2 && badge == Some(2));
+        assert_eq!(e.notices.len(), 1);
+        assert!(e.notices[0].starts_with("vote not sent: "));
+    }
+
+    #[test]
+    fn a_vote_in_doubt_waits_for_a_read_that_can_tell() {
+        let (id, mut e) = voted_on(Vote::Offline);
+        let (open, badge) = open_now(&mut e);
+        assert!(!open.contains(&id) && badge.is_none(), "not known");
+        assert!(e.notices[0].starts_with("can't tell if your vote yes was sent: "));
+        let v = e.votes_unsure[0].event.clone();
+        // A read from before the vote failed says nothing about it.
+        (e.control_loading, e.control_again) = (true, true);
+        e.on_control(CH.into(), Ok((vec![], vec![])));
+        assert_eq!(e.votes_unsure.len(), 1);
+        // The live tail brings it: it was stored.
+        e.on_control_live(&v);
+        assert!(e.votes_unsure.is_empty());
+        assert_eq!(e.notices.last().unwrap(), "voted yes 👍");
+        assert!(!open_now(&mut e).0.contains(&id));
+    }
+
+    #[test]
+    fn a_refused_vote_is_taken_back_at_once() {
+        let (id, mut e) = voted_on(Vote::Refused);
+        assert!(!e.control_open, "no read needed");
+        let (open, badge) = open_now(&mut e);
+        assert!(open.contains(&id) && open.len() == 2 && badge == Some(2));
+        assert_eq!(e.notices, ["vote not sent: relay rejected event: blocked"]);
     }
 
     /// A vote closes an ask and the next one's buttons slide under the

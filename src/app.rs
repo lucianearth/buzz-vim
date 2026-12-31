@@ -376,6 +376,10 @@ pub struct App {
     /// Requests whose vote is on its way to the relay: no second one (a
     /// double tap) until it answers.
     pub control_sending: std::collections::BTreeSet<String>,
+    /// Votes sent with no answer (the event, its label, the error, since
+    /// when), still in `control_sending`: a read of #control begun after
+    /// that decides.
+    pub control_unsure: Vec<(nostr::Event, String, String, std::time::Instant)>,
     /// Which Claude subscription each channel's agents spend (`B`).
     pub subscriptions: Subscriptions,
     /// Each Claude subscription's 5-hour and weekly usage (agents screen).
@@ -511,6 +515,7 @@ impl App {
             control_vote: None,
             control_vote_on: None,
             control_sending: Default::default(),
+            control_unsure: vec![],
             subscriptions: Subscriptions::default(),
             usage: Default::default(),
             sub_tab: SubTab::Channel,
@@ -1046,8 +1051,18 @@ impl App {
     }
 
     /// The relay's answer to a vote: counted, or said why not; either way
-    /// the request takes votes again (if the board allows).
+    /// the request takes votes again (if the board allows). No answer: the
+    /// relay may have it, so #control is read again to see.
     pub fn control_voted(&mut self, ev: &nostr::Event, label: &str, result: anyhow::Result<()>) {
+        if let Err(e) = &result
+            && !crate::relay::refused(e)
+        {
+            self.say(format!("no answer to your vote, reading #control: {e}"));
+            let at = std::time::Instant::now();
+            self.control_unsure
+                .push((ev.clone(), label.into(), e.to_string(), at));
+            return self.actions.push(Action::LoadControl);
+        }
         if let Some(target) = ev
             .tags
             .iter()
@@ -1064,6 +1079,23 @@ impl App {
                 self.say(format!("voted {label} {}", ev.content));
             }
             Err(e) => self.say(format!("vote not sent: {e}")),
+        }
+    }
+
+    /// #control was read, from `began` on: what the relay has decides the
+    /// votes in doubt by then.
+    pub fn control_settle(&mut self, evs: &[nostr::Event], began: std::time::Instant) {
+        for (ev, label, why, _) in self
+            .control_unsure
+            .extract_if(.., |v| v.3 <= began)
+            .collect::<Vec<_>>()
+        {
+            let result = if crate::control::has_reaction(evs, &ev) {
+                Ok(())
+            } else {
+                Err(crate::relay::Refused(why).into())
+            };
+            self.control_voted(&ev, &label, result);
         }
     }
 

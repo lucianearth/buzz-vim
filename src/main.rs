@@ -227,6 +227,11 @@ async fn run(
                                     sync.load_checklist(&c);
                                 }
                                 sync.load_needs(&app.store, &app.checklists.trust.owner);
+                                // Votes and answers missed while offline.
+                                if app.control.loaded {
+                                    let ch = app.control.channel.clone();
+                                    sync.load_control(&ch);
+                                }
                             }
                             was_online = true;
                         }
@@ -350,7 +355,11 @@ fn handle(app: &mut App, sync: &mut Sync, msg: Msg, restore_active: &mut Option<
             }
             sync.want_profiles(want);
         }
-        Msg::Control { channel, result } => {
+        Msg::Control {
+            channel,
+            began,
+            result,
+        } => {
             if channel != app.control.channel {
                 return;
             }
@@ -381,6 +390,7 @@ fn handle(app: &mut App, sync: &mut Sync, msg: Msg, restore_active: &mut Option<
                     }
                     let ids = board.reaction_targets();
                     app.control = board;
+                    app.control_settle(&evs, began);
                     sync.control_tail(&channel, &ids);
                     sync.want_profiles(want);
                 }
