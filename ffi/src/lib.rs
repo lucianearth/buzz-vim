@@ -619,6 +619,8 @@ struct Engine {
     /// icon's badge may be set from it.
     control_fresh: bool,
     vote_hold: control::VoteHold,
+    /// Votes sent with no answer, until #control is read again.
+    votes_unsure: Vec<control::UnsureVote>,
 }
 
 fn now() -> u64 {
@@ -742,6 +744,7 @@ impl Client {
             control_again: false,
             control_fresh: false,
             vote_hold: Default::default(),
+            votes_unsure: vec![],
         };
         let engine = Arc::new(Mutex::new(engine));
         {
@@ -3395,6 +3398,7 @@ mod tests {
             control_again: false,
             control_fresh: false,
             vote_hold: Default::default(),
+            votes_unsure: vec![],
         }
     }
 

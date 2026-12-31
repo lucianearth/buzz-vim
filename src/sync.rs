@@ -103,6 +103,8 @@ pub enum Msg {
     /// note ids (for the live tail of reactions).
     Control {
         channel: String,
+        /// When the read began.
+        began: std::time::Instant,
         result: anyhow::Result<(Vec<Event>, Vec<String>)>,
     },
     /// `B`, step 1: the relay's newest map (or why not), and the edit.
@@ -492,14 +494,19 @@ impl Sync {
     /// The control channel: its messages for the last `DAYS_BACK` days and
     /// every reaction to its notes and ask pings. A live tail follows in
     /// `control_tail`.
-    pub fn load_control(&mut self, channel: &str) {
-        self.control_tail(channel, &[]);
+    pub fn load_control(&mut self, board: &control::Board) {
+        // Reactions stay followed while the read runs, or if it fails.
+        self.control_tail(&board.channel, &board.reaction_targets());
         let r = self.relay.clone();
-        let channel = channel.to_string();
-        let at = now();
+        let channel = board.channel.clone();
+        let (at, began) = (now(), std::time::Instant::now());
         self.spawn(async move {
             let result = control::fetch(&r, &channel, at).await;
-            Msg::Control { channel, result }
+            Msg::Control {
+                channel,
+                began,
+                result,
+            }
         });
     }
 
@@ -508,7 +515,7 @@ impl Sync {
     pub fn control_tail(&mut self, channel: &str, notes: &[String]) {
         let _ = self.live.send(Cmd::Sub {
             id: "control".into(),
-            filters: control::tail_filters(channel, notes, now()),
+            filters: control::tail_filters(channel, notes),
         });
     }
 
@@ -787,8 +794,7 @@ impl Sync {
             Action::EncodeImage(key) => self.encode(app, key),
             Action::WantProfiles(pks) => self.want_profiles(pks),
             Action::LoadControl => {
-                let ch = app.control.channel.clone();
-                self.load_control(&ch);
+                self.load_control(&app.control);
             }
             Action::React {
                 target,

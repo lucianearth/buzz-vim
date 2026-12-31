@@ -249,7 +249,9 @@ impl Relay {
         Ok(())
     }
 
-    /// Submit a signed event (`POST /events`). Errors when the relay rejects it.
+    /// Submit a signed event (`POST /events`). Errors when the relay rejects
+    /// it ([`refused`]), or when we can't know (no answer, a 5xx). A reaction
+    /// the relay already has counts as sent.
     pub async fn publish(&self, event: &Event) -> Result<()> {
         self.submit(event).await.map(|_| ())
     }
@@ -279,23 +281,36 @@ impl Relay {
             .send()
             .await?;
         let s = r.status();
-        let t = r.text().await.unwrap_or_default();
+        let t = if s.is_success() {
+            // An answer cut off is no answer.
+            r.text().await?
+        } else {
+            r.text().await.unwrap_or_default()
+        };
         // A 5xx may have stored it anyway, so it isn't a rejection: sending
         // the same event again is the safe retry.
         if s.is_server_error() {
             bail!("relay error ({s}): {t}");
         }
         if !s.is_success() {
-            bail!("relay rejected event ({s}): {t}");
+            return Err(Refused(format!("relay rejected event ({s}): {t}")).into());
         }
+        // The relay's every 2xx says `accepted`, true or false. Without it
+        // (a proxy's page, a cut body) this is no answer.
         let v = serde_json::from_str::<Value>(&t).unwrap_or_default();
+        let Some(accepted) = v.get("accepted").and_then(Value::as_bool) else {
+            bail!("no answer from the relay ({s} without \"accepted\")");
+        };
         let message = v
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if v.get("accepted").and_then(Value::as_bool) == Some(false) {
-            bail!("relay rejected event: {message}");
+        // One reaction per person, target and emoji: a repeat is answered
+        // `accepted: false, "duplicate: reaction already exists"`.
+        let had = event.kind == Kind::Reaction && is_duplicate(&message);
+        if !accepted && !had {
+            return Err(Refused(format!("relay rejected event: {message}")).into());
         }
         Ok(message)
     }
@@ -505,6 +520,24 @@ fn same_origin(a: &str, b: &str) -> bool {
     matches!((origin(a), origin(b)), (Some(x), Some(y)) if x == y)
 }
 
+/// The relay's own no to an event: it isn't stored.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Whether a failed [`Relay::publish`] is the relay's no. Any other error
+/// (no answer, a 5xx) leaves it open whether the event was stored.
+pub fn refused(e: &anyhow::Error) -> bool {
+    e.is::<Refused>()
+}
+
 /// The relay's "accepted but not stored" answer (buzz-cli's own rule).
 fn is_duplicate(message: &str) -> bool {
     message == "duplicate" || message.starts_with("duplicate:")
@@ -706,6 +739,43 @@ mod tests {
         // "duplicate" inside another message is not the duplicate answer.
         let r = answering(r#"{"accepted":true,"message":"stored; not a duplicate:"}"#).await;
         assert!(r.publish_new(&signed(&r)).await.is_ok());
+    }
+
+    /// A repeated reaction is sent; another kind's duplicate, or any other
+    /// no, is the relay's; no answer is neither.
+    #[tokio::test]
+    async fn a_repeated_reaction_is_sent_and_silence_is_no_refusal() {
+        let r =
+            answering(r#"{"accepted":false,"message":"duplicate: reaction already exists"}"#).await;
+        let react = |r: &super::Relay| {
+            r.sign(EventBuilder::new(Kind::Reaction, "\u{1F44D}"))
+                .unwrap()
+        };
+        assert!(r.publish(&react(&r)).await.is_ok());
+        assert!(super::refused(&r.publish(&signed(&r)).await.unwrap_err()));
+        let r = answering(r#"{"accepted":false,"message":"blocked: no"}"#).await;
+        assert!(super::refused(&r.publish(&react(&r)).await.unwrap_err()));
+        let r = super::Relay::new("http://127.0.0.1:1", Keys::generate(), None).unwrap();
+        assert!(!super::refused(&r.publish(&react(&r)).await.unwrap_err()));
+    }
+
+    /// A 2xx that doesn't say `accepted` leaves it open.
+    #[tokio::test]
+    async fn a_success_without_accepted_is_no_answer() {
+        for body in [
+            "",
+            "<html>busy</html>",
+            r#"{"event_id":"x","accepted":true,"mess"#,
+            r#"{"message":""}"#,
+            r#"{"accepted":"true"}"#,
+        ] {
+            let r = answering(body).await;
+            let err = r.publish(&signed(&r)).await.expect_err(body);
+            assert!(!super::refused(&err), "{body}: {err}");
+            assert!(err.to_string().starts_with("no answer"), "{err}");
+        }
+        let r = answering(r#"{"event_id":"x","accepted":true,"message":""}"#).await;
+        assert!(r.publish(&signed(&r)).await.is_ok());
     }
 
     /// A refused download takes the claimed name back out of the folder.

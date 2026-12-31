@@ -267,6 +267,11 @@ fn ask_emoji(content: &str) -> String {
     }
 }
 
+/// What a reaction is on: its last `e` tag (NIP-25).
+fn reacted_to(ev: &Event) -> Option<&String> {
+    tag_rows(ev, "e").filter_map(|s| s.get(1)).last()
+}
+
 /// The thread root a kind 9 replies into, if it is a reply.
 fn reply_root(ev: &Event) -> Option<String> {
     Message::from_event(ev).root.or_else(|| first(ev, "e"))
@@ -443,8 +448,7 @@ impl Board {
                 }
             }
             7 => {
-                // NIP-25: the target is the last `e` tag.
-                let Some(target) = tag_rows(ev, "e").filter_map(|s| s.get(1)).last() else {
+                let Some(target) = reacted_to(ev) else {
                     return false;
                 };
                 self.reactions
@@ -598,9 +602,9 @@ impl Board {
     }
 
     /// Take back a reaction folded in before the relay answered (a vote
-    /// sent at once), when the relay refused it.
+    /// sent at once), when the relay refused it or turned out not to have it.
     pub fn forget_reaction(&mut self, ev: &Event) -> bool {
-        let Some(target) = tag_rows(ev, "e").filter_map(|s| s.get(1)).last() else {
+        let Some(target) = reacted_to(ev) else {
             return false;
         };
         self.reactions
@@ -811,6 +815,14 @@ pub async fn fetch(
     Ok((evs, ids))
 }
 
+/// Whether `evs`, as read from the relay, have the reaction `ev`: that
+/// person's emoji on that target.
+pub fn has_reaction(evs: &[Event], ev: &Event) -> bool {
+    let same = |e: &Event| (e.kind, e.pubkey, normalize_reaction(&e.content));
+    evs.iter()
+        .any(|e| same(e) == same(ev) && reacted_to(e) == reacted_to(ev))
+}
+
 /// The ids among `evs` whose reactions to read: notes and ask pings.
 fn reaction_ids(evs: &[Event]) -> Vec<String> {
     evs.iter()
@@ -819,12 +831,16 @@ fn reaction_ids(evs: &[Event]) -> Vec<String> {
         .collect()
 }
 
-/// The live tail from `now`: new messages in the channel, and reactions to
-/// `notes` (notes and ask pings: [`Board::reaction_targets`]).
-pub fn tail_filters(channel: &str, notes: &[String], now: u64) -> Vec<Value> {
-    let mut filters = vec![json!({"kinds": [9], "#h": [channel], "since": now, "limit": 0})];
+/// The live tail: new messages in the channel, and reactions to `notes`
+/// (notes and ask pings: [`Board::reaction_targets`]). The reactions' filter
+/// names the channel too: without it the relay sends none, since they
+/// belong to their target's channel. No `since`: the relay holds a live
+/// event's own date to it, and a vote is dated at the tap, maybe before the
+/// tail was last asked for (or by a slower clock). `limit` 0 is no history.
+pub fn tail_filters(channel: &str, notes: &[String]) -> Vec<Value> {
+    let mut filters = vec![json!({"kinds": [9], "#h": [channel], "limit": 0})];
     if !notes.is_empty() {
-        filters.push(json!({"kinds": [7], "#e": notes, "since": now, "limit": 0}));
+        filters.push(json!({"kinds": [7], "#h": [channel], "#e": notes, "limit": 0}));
     }
     filters
 }
@@ -2746,6 +2762,16 @@ mod tests {
             b.can_vote(&n, 0, &lp).unwrap_err(),
             "you already voted approve"
         );
+    }
+
+    /// The relay sends no reaction to a filter without the channel, nor a
+    /// vote from before a `since`.
+    #[test]
+    fn the_tail_lets_every_vote_in() {
+        let f = tail_filters(CH, &["ab".repeat(32)]);
+        assert_eq!(f.len(), 2);
+        assert!(f.iter().all(|f| f["#h"] == json!([CH])), "{f:?}");
+        assert!(f.iter().all(|f| f["since"].is_null()), "{f:?}");
     }
 
     #[test]

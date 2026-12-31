@@ -227,6 +227,10 @@ async fn run(
                                     sync.load_checklist(&c);
                                 }
                                 sync.load_needs(&app.store, &app.checklists.trust.owner);
+                                // Votes and answers missed while offline.
+                                if app.control.loaded {
+                                    sync.load_control(&app.control);
+                                }
                             }
                             was_online = true;
                         }
@@ -350,7 +354,11 @@ fn handle(app: &mut App, sync: &mut Sync, msg: Msg, restore_active: &mut Option<
             }
             sync.want_profiles(want);
         }
-        Msg::Control { channel, result } => {
+        Msg::Control {
+            channel,
+            began,
+            result,
+        } => {
             if channel != app.control.channel {
                 return;
             }
@@ -381,6 +389,7 @@ fn handle(app: &mut App, sync: &mut Sync, msg: Msg, restore_active: &mut Option<
                     }
                     let ids = board.reaction_targets();
                     app.control = board;
+                    app.control_settle(&evs, began);
                     sync.control_tail(&channel, &ids);
                     sync.want_profiles(want);
                 }
@@ -458,8 +467,7 @@ fn handle(app: &mut App, sync: &mut Sync, msg: Msg, restore_active: &mut Option<
             sync.load_needs(&app.store, &app.checklists.trust.owner);
             // The open asks are needs rows: read #control from the start.
             if !app.control.loaded {
-                let ch = app.control.channel.clone();
-                sync.load_control(&ch);
+                sync.load_control(&app.control);
             }
         }
         Msg::Channels(Err(e)) => app.say(format!("couldn't load channels: {e}")),
