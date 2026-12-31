@@ -3,6 +3,7 @@ import SwiftUI
 import UIKit
 import Observation
 import Security
+import UserNotifications
 
 /// The app's one piece of shared state: the Rust client and a version
 /// counter. Views read snapshots from the client in `body` and touch
@@ -107,6 +108,7 @@ final class Model {
             do { try self.start(relay: relay, secret: secret, authTag: authTag) } catch {
                 NSLog("buzz-vim: %@ failed: %@", what, "\(error)")
                 Crash.shared.notLoggedIn()
+                self.resetBadge()
             }
         }
         guard Crash.shared.hasPending else { return go() }
@@ -139,6 +141,7 @@ final class Model {
         client?.flush()
         if let c = client { Push.shared.stop(c, relay: relay) }
         client = nil
+        setBadge(0)
         Crash.shared.signOut()
         Keychain.delete()
         Keychain.delete(account: "relay")
@@ -237,8 +240,33 @@ final class Model {
         }
     }
 
+    /// The icon's badge as this app last set it since it came to the front.
+    @ObservationIgnored private var badge: UInt32?
+
+    /// The app is in front (BuzzVimApp): only then does it set the badge; a
+    /// background wake leaves it to ask-push.
+    @ObservationIgnored var inFront = false
+
+    /// Set the badge anew at the next count, as ask-push may have moved it.
+    /// Logged out there is none, and ask-push doesn't know we are.
+    func resetBadge() {
+        badge = nil
+        if client == nil && !reporting { setBadge(0) }
+    }
+
+    /// The OPEN REQUESTS count on the icon; nil (closed, offline, reading)
+    /// leaves the one ask-push set.
+    private func setBadge(_ n: UInt32?) {
+        guard let n, n != badge else { return }
+        badge = n
+        UNUserNotificationCenter.current().setBadgeCount(Int(n)) { e in
+            if let e { NSLog("buzz-vim: badge: %@", "\(e)") }
+        }
+    }
+
     func bump() {
         version &+= 1
+        if inFront { setBadge(client?.openRequestCount()) }
         if let c = client, !mine.isEmpty {
             let pending = Set(c.unconfirmed())
             for id in mine where !pending.contains(id) {

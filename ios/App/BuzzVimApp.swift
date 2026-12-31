@@ -21,10 +21,13 @@ struct BuzzVimApp: App {
             switch now {
             case .background:
                 Crash.shared.background()
+                model.inFront = false
                 model.client?.setVisible(visible: false)
                 model.client?.flush()
                 model.saveContext()
             case .active:
+                model.inFront = true
+                model.resetBadge()
                 Push.shared.retryStop()
                 model.client?.setVisible(visible: true)
                 model.client?.resume()

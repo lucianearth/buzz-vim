@@ -613,6 +613,11 @@ struct Engine {
     /// opened (then a reconnect reloads it).
     control: Board,
     control_open: bool,
+    control_loading: bool,
+    control_again: bool,
+    /// The board is what the relay last answered, no reload under way: the
+    /// icon's badge may be set from it.
+    control_fresh: bool,
     vote_hold: control::VoteHold,
 }
 
@@ -733,6 +738,9 @@ impl Client {
             checklist_for: None,
             control: Board::new(ctl::DEFAULT_CHANNEL),
             control_open: false,
+            control_loading: false,
+            control_again: false,
+            control_fresh: false,
             vote_hold: Default::default(),
         };
         let engine = Arc::new(Mutex::new(engine));
@@ -1494,6 +1502,9 @@ impl Client {
         let open: Vec<String> = e.opened.iter().cloned().collect();
         for id in open {
             e.window(&id, None);
+        }
+        if e.control_open {
+            e.load_control();
         }
         e.heartbeat();
     }
@@ -3380,6 +3391,9 @@ mod tests {
             checklist_for: None,
             control: Board::new(ctl::DEFAULT_CHANNEL),
             control_open: false,
+            control_loading: false,
+            control_again: false,
+            control_fresh: false,
             vote_hold: Default::default(),
         }
     }
@@ -3448,6 +3462,17 @@ mod tests {
         assert_eq!(count("#h", 2), 2, "one more for the calls meanwhile");
         e.handle(Msg::Needs(vec![]));
         assert_eq!(count("#h", 2), 2, "then none");
+
+        for _ in 0..32 {
+            e.load_control();
+        }
+        let kind9 = "\"kinds\":[9]";
+        assert_eq!(count(kind9, 1), 1, "one #control read in flight");
+        let ch = e.control.channel.clone();
+        e.on_control(ch.clone(), Ok(Default::default()));
+        assert_eq!(count(kind9, 2), 2, "one more for the calls meanwhile");
+        e.on_control(ch, Ok(Default::default()));
+        assert_eq!(count(kind9, 2), 2, "then none");
     }
 
     /// The phone's mode picker takes the core's paths: a saved pick shows

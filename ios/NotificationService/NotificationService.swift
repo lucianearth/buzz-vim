@@ -11,6 +11,7 @@ import UserNotifications
 ///   `push_id`. It shows as sent; this only posts the delivery receipt that
 ///   ask-push counts alerts by.
 /// An `ask` key is what tells them apart: the gateway's wakes carry none.
+/// Its waiting asks' alerts are not `mutable-content`: they never come here.
 final class NotificationService: UNNotificationServiceExtension {
     private let lock = NSLock()
     private var handler: ((UNNotificationContent) -> Void)?
