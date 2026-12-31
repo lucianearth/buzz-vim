@@ -295,7 +295,12 @@ impl Relay {
         if !s.is_success() {
             return Err(Refused(format!("relay rejected event ({s}): {t}")).into());
         }
+        // The relay's every 2xx says `accepted`, true or false. Without it
+        // (a proxy's page, a cut body) this is no answer.
         let v = serde_json::from_str::<Value>(&t).unwrap_or_default();
+        let Some(accepted) = v.get("accepted").and_then(Value::as_bool) else {
+            bail!("no answer from the relay ({s} without \"accepted\")");
+        };
         let message = v
             .get("message")
             .and_then(Value::as_str)
@@ -304,7 +309,7 @@ impl Relay {
         // One reaction per person, target and emoji: a repeat is answered
         // `accepted: false, "duplicate: reaction already exists"`.
         let had = event.kind == Kind::Reaction && is_duplicate(&message);
-        if v.get("accepted").and_then(Value::as_bool) == Some(false) && !had {
+        if !accepted && !had {
             return Err(Refused(format!("relay rejected event: {message}")).into());
         }
         Ok(message)
@@ -752,6 +757,25 @@ mod tests {
         assert!(super::refused(&r.publish(&react(&r)).await.unwrap_err()));
         let r = super::Relay::new("http://127.0.0.1:1", Keys::generate(), None).unwrap();
         assert!(!super::refused(&r.publish(&react(&r)).await.unwrap_err()));
+    }
+
+    /// A 2xx that doesn't say `accepted` leaves it open.
+    #[tokio::test]
+    async fn a_success_without_accepted_is_no_answer() {
+        for body in [
+            "",
+            "<html>busy</html>",
+            r#"{"event_id":"x","accepted":true,"mess"#,
+            r#"{"message":""}"#,
+            r#"{"accepted":"true"}"#,
+        ] {
+            let r = answering(body).await;
+            let err = r.publish(&signed(&r)).await.expect_err(body);
+            assert!(!super::refused(&err), "{body}: {err}");
+            assert!(err.to_string().starts_with("no answer"), "{err}");
+        }
+        let r = answering(r#"{"event_id":"x","accepted":true,"message":""}"#).await;
+        assert!(r.publish(&signed(&r)).await.is_ok());
     }
 
     /// A refused download takes the claimed name back out of the folder.
