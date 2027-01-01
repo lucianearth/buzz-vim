@@ -103,23 +103,53 @@ fn several(what: &str) -> bool {
     w.contains("things:") || w.contains("questions:") || w.matches('?').count() > 1
 }
 
-/// Whether an ask's line asks for the start of what it links: a yes to
-/// "drop the Pencil big item?" must not start it. Unsure is a no.
+/// Whether an ask's line asks for the start of what it links, and only
+/// that: "#channel: ok to start the Pencil (say or type)?". After the
+/// channel and the lead-in its first word is the start itself, so a yes to
+/// dropping, splitting or moving the big item never approves it (judgebot
+/// 2edf6e0a). Unsure is a no: then the 👍 is the ask's alone.
 fn to_start(what: &str) -> bool {
-    const GO: &[&str] = &[
-        "start", "approve", "thumbs", "👍", "ok", "okay", "go", "begin", "build",
+    const LEAD: &[&str] = &[
+        "ok", "okay", "thumbs", "up", "👍", "approve", "approval", "go", "ahead", "can", "may",
+        "shall", "should", "we", "i", "to", "and", "please",
     ];
+    const START: &[&str] = &["start", "begin", "build"];
     const NO: &[&str] = &[
         "abandon", "after", "cancel", "close", "defer", "delay", "delete", "don", "drop", "hold",
-        "instead", "kill", "later", "no", "not", "park", "pause", "postpone", "reject", "remove",
-        "shelve", "skip", "stop", "until", "wait", "withdraw", "without",
+        "instead", "kill", "later", "no", "not", "over", "park", "pause", "postpone", "reject",
+        "remove", "shelve", "skip", "stop", "until", "wait", "withdraw", "without",
     ];
-    let w = what.to_lowercase();
-    let has = |list: &[&str]| {
-        w.split(|c: char| !c.is_alphanumeric() && c != '👍')
-            .any(|w| list.contains(&w))
+    let w = what.trim().to_lowercase();
+    let w = match w.split_once(": ") {
+        Some((channel, rest)) if channel.starts_with('#') && !channel.contains(' ') => rest,
+        _ => &w,
     };
-    has(GO) && !has(NO)
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric() && c != '👍')
+            .filter(|w| !w.is_empty())
+            .map(String::from)
+            .collect()
+    };
+    // What is in brackets explains the item; an "or" there is no choice.
+    let mut depth = 0u32;
+    let outside: String = w
+        .chars()
+        .filter(|c| {
+            let inside = depth > 0;
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            !inside && *c != '('
+        })
+        .collect();
+    let bare = words(&outside);
+    let first = bare.iter().find(|w| !LEAD.contains(&w.as_str()));
+    depth == 0
+        && first.is_some_and(|w| START.contains(&w.as_str()))
+        && !bare.iter().any(|w| w == "or")
+        && !words(w).iter().any(|w| NO.contains(&w.as_str()))
 }
 
 /// The ask's 👍 that says yes.
@@ -507,6 +537,40 @@ mod tests {
     }
 
     const PENCIL: &str = "Thumbs-up to start the Pencil big item?";
+
+    #[test]
+    fn only_a_question_to_start_it_counts() {
+        for yes in [
+            PENCIL,
+            // ec808ed7, the real one.
+            "Thumbs-up to start the Pencil big item (say or type anything, replaces the broken search bar and mics)?",
+            "Ok to start the Pencil?",
+            "#everything-app: OK to start the Pencil?",
+            "Can we build the Pencil?",
+            "👍 to begin the Pencil?",
+            "Start the Pencil?",
+        ] {
+            assert!(to_start(yes), "{yes}");
+        }
+        // judgebot 2edf6e0a: a yes to each of these approved the Pencil.
+        for no in [
+            "Ok to scrap the Pencil big item?",
+            "Approve dropping the Pencil big item?",
+            "Approve postponing the Pencil to February?",
+            "Ok to split the Pencil into two big items?",
+            "Start the Pencil now or in January?",
+            "Start the Pencil (now or in January?",
+            "Ok to rename it before we start the Pencil?",
+            "Should we start over on the Pencil?",
+            "Start the Pencil after the release?",
+            "Was it right to start the Pencil?",
+            "Scrap this: ok to start the Pencil?",
+            "Ok?",
+            "",
+        ] {
+            assert!(!to_start(no), "{no}");
+        }
+    }
 
     /// Ask ec808ed7: about the request of the Pencil big item.
     fn big_ask(what: &str) -> Note {
