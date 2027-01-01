@@ -357,6 +357,7 @@ fn request_strip(app: &App, ids: &[String], all: usize, w: usize) -> Vec<Line<'s
             ));
             keys.push(Span::styled(format!(" {votes}  "), theme::text()));
         }
+        keys.extend(merge_key(app, n));
         let st = app.control.status(n).status.unwrap_or_else(|| "?".into());
         let mut tail = vec![Span::styled(
             format!(" {st} "),
@@ -384,6 +385,7 @@ fn request_strip(app: &App, ids: &[String], all: usize, w: usize) -> Vec<Line<'s
             Style::new()
         };
         out.push(Line::from(head).style(style));
+        out.extend(reach_line(app, n, w).map(|l| l.style(style)));
         out.push(Line::from(keys).style(style));
     }
     if all > ids.len() {
@@ -555,9 +557,29 @@ fn queue_row(
                 theme::tab_idle(),
             ));
         }
+        keys.extend(merge_key(app, n));
+        out.extend(reach_line(app, n, w));
         out.push(Line::from(keys));
     }
     out
+}
+
+/// What else the ask's 👍 does, over its keys.
+fn reach_line(app: &App, n: &Note, w: usize) -> Option<Line<'static>> {
+    let line = format!("     {}", app.control.reach_line(n)?);
+    Some(Line::styled(clip(&line, w), theme::bright()))
+}
+
+/// The key that approves the merge card a row is about.
+fn merge_key(app: &App, n: &Note) -> Vec<Span<'static>> {
+    let k = n.actions.len();
+    if app.control.also(n, k).is_none() {
+        return vec![];
+    }
+    vec![
+        Span::styled(format!(" {} ", k + 1), theme::key()),
+        Span::styled(format!(" 👍 {}  ", crate::reach::MERGE), theme::tab_idle()),
+    ]
 }
 
 /// The "waiting on you" queue (cd963ee5): every needs row, asks first (an
@@ -1116,7 +1138,15 @@ fn request_lines(app: &App, n: &Note) -> Vec<Line<'static>> {
         }
         out.push(Line::from(l));
     }
-    let can: Vec<usize> = (0..n.actions.len())
+    if app.control.status(n).status.as_deref() == Some("open") {
+        out.extend(reach_line(app, n, usize::MAX));
+        out.extend(
+            Some(merge_key(app, n))
+                .filter(|k| !k.is_empty())
+                .map(Line::from),
+        );
+    }
+    let can: Vec<usize> = (0..=n.actions.len())
         .filter(|i| app.can_vote(n, *i).is_ok())
         .collect();
     let hint = if !can.is_empty() {
@@ -2237,9 +2267,9 @@ mod tests {
             assert!(app.control_sending.is_empty() && app.control_unsure.is_empty());
             let said = app.status.as_ref().unwrap().0.clone();
             let want = if case == "stored" {
-                "voted approve 👍"
+                "voted 👍 approve"
             } else {
-                "vote not sent: timed out"
+                "vote not sent (approve): timed out"
             };
             assert_eq!(said, want, "{case}");
         }

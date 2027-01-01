@@ -304,14 +304,24 @@ fn draw_vote(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(n) = app.control_vote_note() else {
         return;
     };
-    let Some(a) = app.control_vote.and_then(|i| n.actions.get(i)) else {
+    let Some(i) = app.control_vote else {
         return;
     };
+    let also = app.control_vote_also.as_ref();
+    let (name, emoji) = match (n.actions.get(i), also) {
+        (Some(a), _) => (a.name.as_str(), a.emoji.as_str()),
+        (None, Some(_)) => (crate::reach::MERGE, crate::model::THUMBS_UP),
+        (None, None) => return,
+    };
+    let card = n.actions.get(i).is_none();
     // An ask says what it asks: a new one may have slid in under the cursor.
     let what = n.details.as_ref().ok().and_then(|d| d["what"].as_str());
-    let lines = vec![
+    let mut lines = vec![
         Line::styled(
-            format!("Vote {} {} on this request?", a.name, a.emoji),
+            match card {
+                true => "Approve this merge?".into(),
+                false => format!("Vote {name} {emoji} on this request?"),
+            },
             theme::bright(),
         ),
         Line::styled(
@@ -328,7 +338,10 @@ fn draw_vote(f: &mut Frame, app: &mut App, area: Rect) {
             theme::muted(),
         ),
         Line::styled(
-            format!("sends a {} reaction to the note, signed by you", a.emoji),
+            match card {
+                true => "sends a 👍 to the merge card, signed by you: it merges".into(),
+                false => format!("sends a {emoji} reaction to the note, signed by you"),
+            },
             theme::faint(),
         ),
         Line::raw(""),
@@ -339,6 +352,11 @@ fn draw_vote(f: &mut Frame, app: &mut App, area: Rect) {
             Span::styled(" cancel", theme::text()),
         ]),
     ];
+    // All of what it approves besides, never cut.
+    if let Some(line) = also.and_then(|a| crate::reach::Reach::Also(a.clone()).line()) {
+        let rows = wrap_plain(&line, 58).into_iter();
+        lines.splice(2..2, rows.map(|l| Line::styled(l, theme::bright())));
+    }
     let r = centered(area, 60, lines.len() as u16 + 2);
     f.render_widget(Clear, r);
     f.render_widget(

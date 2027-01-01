@@ -24,6 +24,7 @@ use buzz_vim_core::needs;
 use buzz_vim_core::palette::{self, Role};
 use buzz_vim_core::pq::{self as core_pq, Piece};
 use buzz_vim_core::quick;
+use buzz_vim_core::reach::Reach;
 use buzz_vim_core::readstate::{self, ReadState};
 use buzz_vim_core::relay::{BlobDescriptor, Relay};
 use buzz_vim_core::sections::{self, Lanes, Section};
@@ -556,6 +557,16 @@ enum Msg {
         event: Box<Event>,
         label: String,
         result: anyhow::Result<()>,
+        /// The ask's, when the vote went for a big item too.
+        reach: Option<(String, Reach)>,
+    },
+    /// What else the open asks' 👍 reach.
+    Reach(HashMap<String, Reach>),
+    /// The 👍 on an ask's merge card went out, or didn't: `said` how.
+    Approved {
+        ask: String,
+        reach: Reach,
+        said: String,
     },
 }
 
@@ -2307,7 +2318,16 @@ impl Engine {
                 event,
                 label,
                 result,
-            } => self.on_voted(&event, label, result),
+                reach,
+            } => {
+                self.control.reach.extend(reach);
+                self.on_voted(&event, label, result)
+            }
+            Msg::Reach(read) => self.control.reached(read),
+            Msg::Approved { ask, reach, said } => {
+                self.control.reach.insert(ask, reach);
+                self.notices.push(said);
+            }
             Msg::Sent { id, result } => {
                 let Some(ev) = self.sending.remove(&id) else {
                     return;

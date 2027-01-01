@@ -72,6 +72,9 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
   and the tab's flag for 7 days, or until the day the reason ends with (`waiting on legal until Friday`; also
   `tomorrow`, `Jan 8`, `2027-01-08`, `3 days`; back at 9:00 local, at most 59 days after it was asked). It stays open, under "On ice (N)" at the bottom with
   its reason and day; `⏎` and the digits work there, and `z` takes it off ice at once.
+- One 👍 is enough (both apps, `core/src/reach.rs`): on an ask about the "New big item" message of a still proposed big item, your 👍 goes on
+  that message too, and the row says so first (`👍 also approves the big item: …`). A row about a merge card only you can approve has an `approve merge`
+  choice, under the change's title, that puts the 👍 on the card itself. An ask with several questions, or one that only mentions a big item, keeps its 👍.
 - The cockpit (`C` then `c`): the private #control channel's notes (`buzz control publish`, one per topic, day
   and source; the newest wins (asks excepted: each stays open until its own close rule closes it), a missing
   day is a gap). The overview is an ops cockpit: open requests on

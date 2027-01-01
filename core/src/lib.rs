@@ -22,6 +22,7 @@ pub mod palette;
 pub mod pq;
 pub mod push;
 pub mod quick;
+pub mod reach;
 pub mod readstate;
 pub mod relay;
 pub mod routing;

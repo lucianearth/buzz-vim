@@ -362,6 +362,13 @@ private struct RequestBlock: View {
             .contentShape(Rectangle())
             .onTapGesture { open?() }
             if r.status == "open" {
+                // What else a 👍 here does; a title in it is an agent's: plain text.
+                if let also = r.also {
+                    Text(verbatim: also)
+                        .font(.small)
+                        .foregroundStyle(theme.bright)
+                        .lineLimit(6)
+                }
                 // Wraps to a second row when the actions don't fit.
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 10) { buttons(r) }
@@ -418,7 +425,7 @@ private struct RequestBlock: View {
             return
         }
         do {
-            try client.controlVote(note: r.id, action: a.index)
+            try client.controlVote(note: r.id, action: a.index, also: r.also)
             model.say("voting \(a.name) \(a.emoji)…")
         } catch let BuzzError.Failed(message) {
             model.say(message)

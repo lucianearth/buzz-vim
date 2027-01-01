@@ -24,6 +24,7 @@ use crate::media::Media;
 use crate::mention;
 use crate::model::Store;
 use crate::needs::{self, Row};
+use crate::reach::Also;
 use crate::readstate::{self, ReadState};
 use crate::routing::{self, Decision, Lane, Pick, Window};
 use crate::sections::Section;
@@ -189,6 +190,13 @@ pub enum Action {
         target: String,
         emoji: String,
         label: String,
+        /// The big item this 👍 also approves.
+        also: Option<Also>,
+    },
+    /// The 👍 on the merge card an ask is about.
+    Approve {
+        ask: String,
+        also: Also,
     },
     /// Put an ask on ice, or take it off (`ice.until` 0): a reply in its
     /// #control thread.
@@ -380,6 +388,8 @@ pub struct App {
     /// The action asked about (y/n) before voting, and the request it is on.
     pub control_vote: Option<usize>,
     pub control_vote_on: Option<String>,
+    /// What the box says the vote also approves, and so what it sends.
+    pub control_vote_also: Option<Also>,
     /// Lucian's asks on ice, as last drawn: the queue's last group, after
     /// `needs`.
     pub iced: Vec<(Row, Ice)>,
@@ -526,6 +536,7 @@ impl App {
             control_max_scroll: 0,
             control_vote: None,
             control_vote_on: None,
+            control_vote_also: None,
             iced: vec![],
             ice_draft: Draft::default(),
             ice_on: None,
@@ -1194,9 +1205,9 @@ impl App {
         match result {
             Ok(()) => {
                 self.control.apply(ev);
-                self.say(format!("voted {label} {}", ev.content));
+                self.say(format!("voted {} {label}", ev.content));
             }
-            Err(e) => self.say(format!("vote not sent: {e}")),
+            Err(e) => self.say(format!("vote not sent ({label}): {e}")),
         }
     }
 
@@ -1224,6 +1235,7 @@ impl App {
         };
         match self.can_vote(n, action) {
             Ok(()) => {
+                self.control_vote_also = self.control.also(n, action).cloned();
                 self.control_vote = Some(action);
                 self.control_vote_on = Some(id.to_string());
                 self.mode = Mode::Vote;
@@ -1234,6 +1246,7 @@ impl App {
 
     fn send_vote(&mut self) {
         self.mode = Mode::Normal;
+        let also = self.control_vote_also.take();
         let Some(i) = self.control_vote.take() else {
             return;
         };
@@ -1244,16 +1257,26 @@ impl App {
         else {
             return;
         };
-        let Some(a) = n.actions.get(i) else { return };
-        // Asked again: the request may have closed while the box was up.
+        // Asked again: the request may have closed while the box was up, or
+        // its 👍 reach something else than the box said.
         if let Err(why) = self.can_vote(n, i) {
             return self.say(format!("can't vote: {why}"));
         }
+        if self.control.also(n, i) != also.as_ref() {
+            return self.say("no vote sent: what it approves changed, look again");
+        }
+        let Some(a) = n.actions.get(i) else {
+            let ask = n.id.clone();
+            return self
+                .actions
+                .extend(also.map(|also| Action::Approve { ask, also }));
+        };
         self.control_sending.insert(n.id.clone());
         self.actions.push(Action::React {
             target: n.id.clone(),
             emoji: a.emoji.clone(),
-            label: a.name.clone(),
+            label: self.control.vote_label(n, i),
+            also,
         });
     }
 
@@ -2313,6 +2336,7 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
                     self.control_vote = None;
                     self.control_vote_on = None;
+                    self.control_vote_also = None;
                     self.mode = Mode::Normal;
                     self.say("no vote sent");
                 }
