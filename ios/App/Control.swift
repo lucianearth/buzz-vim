@@ -95,6 +95,11 @@ struct ControlView: View {
                         if let l = r.link { open(l) } else { go(.note(r.id)) }
                     }
                 }
+                if !o.iced.isEmpty {
+                    IcedGroup(client: client, iced: o.iced) { r in
+                        if let l = r.link { open(l) } else { go(.note(r.id)) }
+                    }
+                }
                 TileGrid(tiles: o.tiles) { go(.topic($0)) }
                 if let hooks = o.hooks {
                     Button { go(.note(hooks)) } label: {
@@ -185,6 +190,8 @@ private struct RequestStrip: View {
     let requests: [ControlRequest]
     let open: (ControlRequest) -> Void
     @Environment(\.theme) private var theme
+    /// The ask its Ice button asked about: the Ice sheet is up.
+    @State private var icing: ControlRequest?
 
     var body: some View {
         // Lazy: every poke from Rust redraws this, so only the rows on screen.
@@ -193,7 +200,15 @@ private struct RequestStrip: View {
                 .font(.textBold)
                 .foregroundStyle(theme.warn)
             ForEach(requests, id: \.id) { r in
-                RequestBlock(client: client, request: r) { open(r) }
+                RequestBlock(client: client, request: r, iceLabel: "Ice", ice: { icing = r }) { open(r) }
+            }
+        }
+        .sheet(isPresented: Binding(get: { icing != nil }, set: { if !$0 { icing = nil } })) {
+            if let r = icing {
+                IceSheet(client: client, request: r)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .modifier(Themed())
             }
         }
         .padding(.leading, 6)
@@ -206,11 +221,111 @@ private struct RequestStrip: View {
     }
 }
 
+/// The asks on ice, under the open ones and in no count: each with when it
+/// comes back and why. Its button takes one off ice.
+private struct IcedGroup: View {
+    let client: Client
+    let iced: [ControlIced]
+    let open: (ControlRequest) -> Void
+    @Environment(Model.self) private var model
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 14) {
+            Text("On ice (\(iced.count))")
+                .font(.textBold)
+                .foregroundStyle(theme.muted)
+            ForEach(iced, id: \.request.id) { i in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(i.line)
+                        .font(.small)
+                        .foregroundStyle(theme.bright)
+                        .lineLimit(4)
+                    RequestBlock(client: client, request: i.request, iceLabel: "Take off ice",
+                                 ice: { off(i.request) }) { open(i.request) }
+                }
+            }
+        }
+        .modifier(Card())
+    }
+
+    private func off(_ r: ControlRequest) {
+        do {
+            model.say(try client.controlUnice(note: r.id) + "…")
+            model.bump()
+        } catch let BuzzError.Failed(message) {
+            model.say(message)
+        } catch {
+            model.say(error.localizedDescription)
+        }
+    }
+}
+
+/// Why an ask goes on ice, typed or dictated; the line under it says when
+/// it comes back.
+private struct IceSheet: View {
+    let client: Client
+    let request: ControlRequest
+    @Environment(Model.self) private var model
+    @Environment(\.theme) private var theme
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+    /// What kept it from being sent: a notice would be under the sheet.
+    @State private var failed: String?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Ice: \(request.line)")
+                .font(.label)
+                .foregroundStyle(theme.text)
+                .lineLimit(2)
+            TextField("why?", text: $text, axis: .vertical)
+                .font(.text)
+                .lineLimit(2...6)
+                .focused($focused)
+                .padding(12)
+                .background(theme.card, in: RoundedRectangle(cornerRadius: 14))
+                .onChange(of: text) { _, _ in failed = nil }
+            HStack {
+                Text(failed ?? client.controlIceHint(text: text))
+                    .font(.small)
+                    .foregroundStyle(failed == nil ? theme.faint : theme.page)
+                Spacer()
+                Button("Ice") { send() }
+                    .font(.button)
+                    .foregroundStyle(theme.accent)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 22)
+        .padding(.top, 26)
+        .background(theme.sheet)
+        .onAppear { focused = true }
+    }
+
+    private func send() {
+        do {
+            model.say(try client.controlIce(note: request.id, text: text) + "…")
+            model.bump()
+            dismiss()
+        } catch let BuzzError.Failed(message) {
+            failed = message
+        } catch {
+            failed = error.localizedDescription
+        }
+    }
+}
+
 /// One request: its line, its buttons, who may vote and how old it is.
 /// `open` nil when it is already the note on screen, whose summary says how.
 private struct RequestBlock: View {
     let client: Client
     let request: ControlRequest
+    /// Ice, or off it: a button and not a swipe, which the pager under this
+    /// page takes. nil when the row has none.
+    var iceLabel = ""
+    var ice: (() -> Void)? = nil
     var open: (() -> Void)? = nil
     @Environment(Model.self) private var model
     @Environment(\.theme) private var theme
@@ -257,10 +372,26 @@ private struct RequestBlock: View {
                     .font(.small)
                     .foregroundStyle(theme.status(r.status))
             }
-            Text(footer(r))
-                .font(.small)
-                .foregroundStyle(theme.faint)
-                .lineLimit(1)
+            HStack {
+                Text(footer(r))
+                    .font(.small)
+                    .foregroundStyle(theme.faint)
+                    .lineLimit(1)
+                if let ice {
+                    Spacer()
+                    Button {
+                        if let why = r.noIce { model.say(why) } else { ice() }
+                    } label: {
+                        Label(iceLabel, systemImage: "snowflake")
+                            .font(.small)
+                            .foregroundStyle(theme.accent)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .layoutPriority(1)
+                }
+            }
         }
     }
 

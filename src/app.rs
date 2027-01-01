@@ -17,6 +17,7 @@ use crate::clip::Pending;
 use crate::config::Loop;
 use crate::control::Board;
 use crate::draft::Draft;
+use crate::ice::Ice;
 use crate::keys::Mode;
 use crate::live::ConnState;
 use crate::media::Media;
@@ -188,6 +189,12 @@ pub enum Action {
         target: String,
         emoji: String,
         label: String,
+    },
+    /// Put an ask on ice, or take it off (`ice.until` 0): a reply in its
+    /// #control thread.
+    Ice {
+        target: String,
+        ice: Ice,
     },
     /// `B`: re-read the map from the relay, apply the edit to the newest,
     /// sign and publish (`label` says what changed).
@@ -373,11 +380,17 @@ pub struct App {
     /// The action asked about (y/n) before voting, and the request it is on.
     pub control_vote: Option<usize>,
     pub control_vote_on: Option<String>,
+    /// Lucian's asks on ice, as last drawn: the queue's last group, after
+    /// `needs`.
+    pub iced: Vec<(Row, Ice)>,
+    /// `z`'s reason as typed, and the ask it is about.
+    pub ice_draft: Draft,
+    pub ice_on: Option<String>,
     /// Requests whose vote is on its way to the relay: no second one (a
     /// double tap) until it answers.
     pub control_sending: std::collections::BTreeSet<String>,
-    /// Votes sent with no answer (the event, its label, the error, since
-    /// when), still in `control_sending`: a read of #control begun after
+    /// Votes (and ice marks) sent with no answer (the event, its label, the
+    /// error, since when), a vote still in `control_sending`: a read of #control begun after
     /// that decides.
     pub control_unsure: Vec<(nostr::Event, String, String, std::time::Instant)>,
     /// Which Claude subscription each channel's agents spend (`B`).
@@ -513,6 +526,9 @@ impl App {
             control_max_scroll: 0,
             control_vote: None,
             control_vote_on: None,
+            iced: vec![],
+            ice_draft: Draft::default(),
+            ice_on: None,
             control_sending: Default::default(),
             control_unsure: vec![],
             subscriptions: Subscriptions::default(),
@@ -790,6 +806,16 @@ impl App {
         )
     }
 
+    /// The asks on ice, from what we hold now.
+    pub fn iced_rows(&self) -> Vec<(Row, Ice)> {
+        needs::iced_rows(
+            &self.store,
+            &self.checklists,
+            &self.control,
+            crate::sync::now(),
+        )
+    }
+
     // ---------- channel mode ----------
 
     /// A channel's tab: its mode and flag, from `rows` (`needs_rows`).
@@ -893,7 +919,7 @@ impl App {
     pub fn control_overview(&self) -> (Vec<String>, Vec<String>) {
         let reqs = self
             .control
-            .card_requests()
+            .card_requests(crate::sync::now())
             .iter()
             .take(crate::control::STRIP_MAX)
             .map(|n| n.id.clone())
@@ -961,9 +987,97 @@ impl App {
         self.control_queue && self.control_note.is_none() && self.control_topic.is_none()
     }
 
+    /// The queue's rows: what waits, then the asks on ice.
+    pub fn queue_len(&self) -> usize {
+        self.needs.len() + self.iced.len()
+    }
+
+    /// The queue row picked.
+    fn queue_row(&self) -> Option<&Row> {
+        let i = self.queue_cursor;
+        let iced = || self.iced.get(i - self.needs.len()).map(|(r, _)| r);
+        self.needs.get(i).or_else(iced)
+    }
+
+    /// `z` on a queue row: asks why, then puts the ask on ice; on one that
+    /// is on ice, takes it off at once.
+    fn queue_ice(&mut self) {
+        let Some(r) = self.queue_row() else {
+            return self.say("nothing here to put on ice");
+        };
+        let Some(id) = r.ask_id().map(str::to_string) else {
+            return self.say("not an ask: only asks go on ice");
+        };
+        let Some(n) = self.control.note(&id) else {
+            return;
+        };
+        if let Err(why) = self.control.can_ice(n, &self.store.me) {
+            return self.say(format!("can't: {why}"));
+        }
+        if self.queue_cursor < self.needs.len() {
+            self.ice_draft.clear();
+            self.ice_on = Some(id);
+            self.mode = Mode::Ice;
+        } else {
+            let ice = Ice {
+                until: 0,
+                reason: String::new(),
+            };
+            self.actions.push(Action::Ice { target: id, ice });
+            // Its row goes up to the asks: stay in the group.
+            self.queue_cursor += 1;
+        }
+    }
+
+    /// The reason prompt: one line.
+    fn key_ice(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let d = &mut self.ice_draft;
+        match k.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.say("not put on ice");
+            }
+            // The prompt stays for what is missing.
+            KeyCode::Enter => {
+                let now = crate::sync::now();
+                let id = self.ice_on.clone().unwrap_or_default();
+                let ice = crate::ice::parse(&d.text, now).and_then(|ice| {
+                    let me = &self.store.me;
+                    self.control.ice_reply(&id, &ice, me, now).map(|_| ice)
+                });
+                match ice {
+                    Ok(ice) => {
+                        self.mode = Mode::Normal;
+                        self.ice_on = None;
+                        self.actions.push(Action::Ice { target: id, ice });
+                        // The last row that waits: not onto the group under
+                        // it, where a second z takes another ask off ice.
+                        if self.queue_cursor + 1 == self.needs.len() {
+                            self.queue_cursor = self.queue_cursor.saturating_sub(1);
+                        }
+                    }
+                    Err(why) => self.say(format!("not put on ice: {why}")),
+                }
+            }
+            KeyCode::Char('w') if ctrl => d.delete_word(),
+            KeyCode::Char('u') if ctrl => d.clear(),
+            KeyCode::Char('a') if ctrl => d.home(),
+            KeyCode::Char('e') if ctrl => d.end(),
+            KeyCode::Char(c) if !ctrl => d.insert(c.encode_utf8(&mut [0; 4])),
+            KeyCode::Backspace => d.backspace(),
+            KeyCode::Delete => d.delete(),
+            KeyCode::Left => d.left(),
+            KeyCode::Right => d.right(),
+            KeyCode::Home => d.home(),
+            KeyCode::End => d.end(),
+            _ => {}
+        }
+    }
+
     /// ⏎ on a queue row: its thread at its message. Backspace comes back.
     fn queue_open(&mut self) {
-        let Some(r) = self.needs.get(self.queue_cursor).cloned() else {
+        let Some(r) = self.queue_row().cloned() else {
             return;
         };
         let (here, steps) = (self.here(), self.jumps.len());
@@ -978,7 +1092,7 @@ impl App {
 
     /// Keys on the queue. True when the key was its own.
     fn key_queue(&mut self, k: KeyEvent) -> bool {
-        let last = self.needs.len().saturating_sub(1);
+        let last = self.queue_len().saturating_sub(1);
         // The rows may have shrunk since the last draw.
         self.queue_cursor = self.queue_cursor.min(last);
         match k.code {
@@ -1007,10 +1121,10 @@ impl App {
             // A digit reacts to an ask row with that choice; with no rows it
             // leaves for the tab, as elsewhere.
             KeyCode::Char(c @ '1'..='9') => {
-                if self.needs.is_empty() {
+                if self.queue_len() == 0 {
                     return false;
                 }
-                match self.needs.get(self.queue_cursor).and_then(|r| r.ask_id()) {
+                match self.queue_row().and_then(|r| r.ask_id()) {
                     Some(id) => {
                         let id = id.to_string();
                         self.ask_vote(&id, c as usize - '1' as usize)
@@ -1018,6 +1132,7 @@ impl App {
                     None => self.say("not an ask: ⏎ opens it to answer"),
                 }
             }
+            KeyCode::Char('z') => self.queue_ice(),
             code if acts_on_channel(code) => {}
             _ => return false,
         }
@@ -1043,16 +1158,28 @@ impl App {
 
     /// The relay's answer to a vote: counted, or said why not; either way
     /// the request takes votes again (if the board allows). No answer: the
-    /// relay may have it, so #control is read again to see.
+    /// relay may have it, so #control is read again to see. An ice mark (a
+    /// reply) the same, but it counted at once: a refusal takes it back.
     pub fn control_voted(&mut self, ev: &nostr::Event, label: &str, result: anyhow::Result<()>) {
+        let ice = ev.kind.as_u16() == 9;
         if let Err(e) = &result
             && !crate::relay::refused(e)
         {
-            self.say(format!("no answer to your vote, reading #control: {e}"));
+            let what = if ice { label } else { "your vote" };
+            self.say(format!("no answer to {what}, reading #control: {e}"));
             let at = std::time::Instant::now();
             self.control_unsure
                 .push((ev.clone(), label.into(), e.to_string(), at));
             return self.actions.push(Action::LoadControl);
+        }
+        if ice {
+            return match result {
+                Ok(()) => self.say(label),
+                Err(e) => {
+                    self.control.forget(ev);
+                    self.say(format!("not sent ({label}): {e}"))
+                }
+            };
         }
         if let Some(target) = ev
             .tags
@@ -1074,14 +1201,14 @@ impl App {
     }
 
     /// #control was read, from `began` on: what the relay has decides the
-    /// votes in doubt by then.
+    /// votes and ice marks in doubt by then.
     pub fn control_settle(&mut self, evs: &[nostr::Event], began: std::time::Instant) {
         for (ev, label, why, _) in self
             .control_unsure
             .extract_if(.., |v| v.3 <= began)
             .collect::<Vec<_>>()
         {
-            let result = if crate::control::has_reaction(evs, &ev) {
+            let result = if crate::control::has_sent(evs, &ev) {
                 Ok(())
             } else {
                 Err(crate::relay::Refused(why).into())
@@ -2040,6 +2167,10 @@ impl App {
             self.quick_draft.insert(&text);
             return;
         }
+        // The ice prompt is one line.
+        if self.mode == Mode::Ice {
+            return self.ice_draft.insert(&text.replace('\n', " "));
+        }
         // Nor does the Control view: a paste there would land in the
         // channel hidden under it (or swap the vote box for Insert).
         if self.control_view {
@@ -2107,6 +2238,9 @@ impl App {
             if self.mode == Mode::Pq {
                 return self.pq_close();
             }
+            if self.mode == Mode::Ice {
+                return self.key_ice(KeyEvent::from(KeyCode::Esc));
+            }
             if self.mode == Mode::Insert && !self.draft_ref().is_empty() {
                 self.draft_mut().clear();
                 self.mode = Mode::Normal;
@@ -2133,6 +2267,7 @@ impl App {
         match self.mode {
             Mode::Quick => self.key_quick(k),
             Mode::Pq => self.key_pq(k),
+            Mode::Ice => self.key_ice(k),
             Mode::Insert => self.key_insert(k),
             Mode::Normal => self.key_normal(k),
             Mode::Sections => self.key_sections(k),
@@ -3177,7 +3312,7 @@ impl App {
                         let s = self.control_scroll as isize + d;
                         self.control_scroll = s.clamp(0, self.control_max_scroll as isize) as usize;
                     } else if self.on_queue() {
-                        let last = self.needs.len().saturating_sub(1) as isize;
+                        let last = self.queue_len().saturating_sub(1) as isize;
                         let c = self.queue_cursor as isize + d.signum();
                         self.queue_cursor = c.clamp(0, last) as usize;
                     } else {

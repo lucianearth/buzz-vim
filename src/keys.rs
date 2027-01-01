@@ -17,6 +17,8 @@ pub enum Mode {
     Quick,
     /// Asking before archiving the tab picked in the tab menu.
     Archive,
+    /// `z` on the queue: why an ask goes on ice, one line.
+    Ice,
     /// Asking before voting on a control request (a kind-7 reaction).
     Vote,
     /// `B`: whose Claude subscription this channel's agents spend.
@@ -41,6 +43,7 @@ impl Mode {
             Mode::Reset => "RESET?",
             Mode::Quick => "Q",
             Mode::Archive => "ARCHIVE?",
+            Mode::Ice => "ICE",
             Mode::Vote => "VOTE?",
             Mode::Subscription => "SUBSCRIPTION",
             Mode::Switch => "MODE",
@@ -150,7 +153,7 @@ const CONTROL: Section = (
     "control (C)",
     &[
         ("⏎ l", "open row / request / topic", Help),
-        ("1-9", "react to an ask / vote", Help),
+        ("1-9 z", "react to an ask / vote, ice", Help),
         ("c", "queue / cockpit", Help),
         ("o", "a note's images", Help),
         ("r", "reload #control", Help),
@@ -280,6 +283,14 @@ pub fn sections(mode: Mode) -> &'static [Section] {
         Mode::Confirm => &[("upload", &[("y ⏎", "upload to Buzz", Footer), NO])],
         Mode::Reset => &[("reset", &[("y ⏎", "reset", Footer), NO])],
         Mode::Archive => &[("archive", &[("y ⏎", "archive", Footer), NO])],
+        Mode::Ice => &[(
+            "ice",
+            &[
+                ("⏎", "put it on ice", Footer),
+                ("until Friday", "at the end: the day it's back", Footer),
+                ("esc", "cancel", Footer),
+            ],
+        )],
         Mode::Vote => &[("vote", &[("y ⏎", "send the reaction", Footer), NO])],
         Mode::Quick => &[QUICK],
         Mode::Subscription => &[SUBSCRIPTION],

@@ -17,8 +17,8 @@ mod theme;
 mod ui;
 
 use buzz_vim_core::{
-    chanmode, checklist, control, draft, links, live, log, mention, model, needs, quick, readstate,
-    relay, routing, sections, subscription, telemetry, unread, usage,
+    chanmode, checklist, control, draft, ice, links, live, log, mention, model, needs, quick,
+    readstate, relay, routing, sections, subscription, telemetry, unread, usage,
 };
 
 use std::sync::Arc;
@@ -875,5 +875,247 @@ mod tests {
         assert!(app.pending.is_none());
         assert_eq!(app.mode, keys::Mode::Sections);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A relay that answers every event with `how` (None: takes it).
+    fn relay_saying(how: Option<&'static str>, me: nostr::Keys) -> relay::Relay {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut c in server.incoming().flatten() {
+                let (mut req, mut buf) = (vec![], [0u8; 1 << 14]);
+                while let Ok(n @ 1..) = c.read(&mut buf) {
+                    req.extend_from_slice(&buf[..n]);
+                    let s = String::from_utf8_lossy(&req);
+                    let body = s.split_once("\r\n\r\n").map_or("", |b| b.1);
+                    if serde_json::from_str::<Value>(body).is_ok() {
+                        break;
+                    }
+                }
+                let a =
+                    serde_json::json!({"accepted": how.is_none(), "message": how.unwrap_or("")});
+                let (a, n) = (a.to_string(), a.to_string().len());
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\ncontent-length: {n}\r\nconnection: close\r\n\r\n{a}"
+                );
+            }
+        });
+        relay::Relay::new(&url, me, None).unwrap()
+    }
+
+    const SRC: &str = "2130646b-d6c8-4ec3-93e3-36f77bee1a37";
+
+    /// The queue with two asks (the newer first) and a person's @mention,
+    /// and the asks' ids.
+    fn ask_app(me: &nostr::Keys) -> (App, [String; 2]) {
+        let sign = |k: &nostr::Keys, text: &str, tags: &[&[&str]], ago: u64| {
+            nostr::EventBuilder::new(nostr::Kind::Custom(9), text)
+                .tags(
+                    tags.iter()
+                        .map(|t| nostr::Tag::parse(t.iter().copied()).unwrap()),
+                )
+                .custom_created_at(nostr::Timestamp::from(sync::now() - ago))
+                .sign_with_keys(k)
+                .unwrap()
+        };
+        let op = me.public_key().to_hex();
+        let mut app = App::new(op.clone(), None);
+        app.checklists.trust.owner = op.clone();
+        app.control.loaded = true;
+        app.store.channel_mut(SRC).name = "infra".into();
+        app.tabs = vec![SRC.into()];
+        let bot = nostr::Keys::generate();
+        let asks = [("Merge the lane?", 60), ("Get the AWS access", 7200)].map(|(what, ago)| {
+            let d = serde_json::json!({"level": "waiting", "what": what, "do": "say go",
+                "cost": "x", "channel": SRC, "link": format!("buzz://message?channel={SRC}&id={}", "a".repeat(64))});
+            let text = format!("x\n\n{}\n{d:#}\n```", control::DETAILS_FENCE);
+            let tags: [&[&str]; 5] = [
+                &["h", control::DEFAULT_CHANNEL],
+                &["control-topic", "ask"],
+                &["control-approver", &op],
+                &["control-action", "go", "👍"],
+                &["control-action", "decline", "👎"],
+            ];
+            let ev = sign(&bot, &text, &tags, ago);
+            assert!(app.control.apply(&ev));
+            ev.id.to_hex()
+        });
+        let human = nostr::Keys::generate();
+        let hi = sign(&human, "lunch?", &[&["h", SRC], &["p", &op]], 30);
+        app.store.apply(&hi);
+        (app, asks)
+    }
+
+    fn queue_screen(app: &mut App) -> String {
+        let (w, h) = (100, 24);
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        t.draw(|f| ui::draw(f, app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let row = |y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        (0..h)
+            .map(|y| row(y).trim_end().to_string() + "\n")
+            .collect()
+    }
+
+    fn press(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            let code = match c {
+                '\n' => crossterm::event::KeyCode::Enter,
+                '\x1b' => crossterm::event::KeyCode::Esc,
+                c => crossterm::event::KeyCode::Char(c),
+            };
+            app.on_term(crossterm::event::Event::Key(code.into()));
+        }
+    }
+
+    fn said(app: &App) -> String {
+        app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default()
+    }
+
+    /// `z` on an ask: a reason, and its row goes to the On ice group at
+    /// once, in no count; `z` there brings it back. A refusal undoes each.
+    #[tokio::test]
+    async fn z_puts_an_ask_on_ice_and_takes_it_off() {
+        for refusal in [None, Some("blocked")] {
+            let me = nostr::Keys::generate();
+            let (mut app, [merge, aws]) = ask_app(&me);
+            let (live_tx, _live_rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut sync = sync::Sync::new(relay_saying(refusal, me), live_tx, tx);
+            press(&mut app, "C");
+            let s = queue_screen(&mut app);
+            assert!(
+                s.contains("waiting on you · 3") && !s.contains("On ice"),
+                "{s}"
+            );
+            assert_eq!(app.flagged_tabs(&app.needs).len(), 1);
+
+            // No reason: it says so, and the prompt stays. Esc sends nothing.
+            press(&mut app, "jz\n");
+            assert!(said(&app).contains("it needs a reason"), "{}", said(&app));
+            assert_eq!(app.mode, keys::Mode::Ice);
+            press(&mut app, "half a th\x1b");
+            assert_eq!((app.mode, app.actions.len()), (keys::Mode::Normal, 0));
+
+            press(&mut app, "zwaiting on ops until 3 days");
+            let s = queue_screen(&mut app);
+            let back = ice::day(sync::now() + 3 * 86_400, sync::now());
+            assert!(s.contains("on ice: Get the AWS access"), "{s}");
+            assert!(s.contains(&format!("comes back {back}")), "{s}");
+            assert!(!s.contains("half a th"), "{s}");
+            press(&mut app, "\n");
+            for a in std::mem::take(&mut app.actions) {
+                sync.run(&mut app, a);
+            }
+            // Before the relay answers.
+            let s = queue_screen(&mut app);
+            assert!(s.contains("waiting on you · 2"), "{s}");
+            let (top, ice) = s.split_once("On ice (1)").expect("the group");
+            assert!(
+                top.contains("Merge the lane?") && !top.contains("AWS"),
+                "{s}"
+            );
+            assert!(ice.contains("Get the AWS access"), "{s}");
+            assert!(
+                ice.contains(&format!("until {back} · waiting on ops")),
+                "{s}"
+            );
+            if std::env::var_os("BUZZ_VIM_SHOT").is_some() {
+                println!("{s}");
+            }
+            handle(&mut app, &mut sync, rx.recv().await.unwrap(), &mut None);
+            let s = queue_screen(&mut app);
+            if refusal.is_some() {
+                assert!(
+                    s.contains("waiting on you · 3") && !s.contains("On ice ("),
+                    "{s}"
+                );
+                assert!(said(&app).contains("blocked"), "{}", said(&app));
+                continue;
+            }
+            assert_eq!(said(&app), format!("on ice until {back}: waiting on ops"));
+            assert!(s.contains("On ice (1)"), "{s}");
+
+            // The cursor reaches it, last: a digit still reacts to it.
+            press(&mut app, "G2");
+            assert_eq!(app.control_vote_on.as_deref(), Some(aws.as_str()));
+            press(&mut app, "n");
+            // `z` there: off at once, no prompt.
+            press(&mut app, "z");
+            assert_eq!(app.mode, keys::Mode::Normal);
+            for a in std::mem::take(&mut app.actions) {
+                sync.run(&mut app, a);
+            }
+            let s = queue_screen(&mut app);
+            assert!(
+                s.contains("waiting on you · 3") && !s.contains("On ice ("),
+                "{s}"
+            );
+            handle(&mut app, &mut sync, rx.recv().await.unwrap(), &mut None);
+            assert_eq!(said(&app), "off ice");
+
+            // A mention is no ask.
+            press(&mut app, "Gz");
+            assert_eq!(said(&app), "not an ask: only asks go on ice");
+            assert_eq!(app.mode, keys::Mode::Normal);
+
+            // Icing the last row that waits leaves the cursor among those.
+            app.store.channel_mut(SRC).messages.clear();
+            queue_screen(&mut app);
+            press(&mut app, "Gzops\n");
+            assert_eq!((app.queue_cursor, app.actions.len()), (0, 1));
+            app.actions.clear();
+
+            // All on ice: nothing waits, no tab flag from them, both listed.
+            for id in [&merge, &aws] {
+                let ice = ice::parse("x", sync::now()).unwrap();
+                let target = id.clone();
+                sync.run(&mut app, Action::Ice { target, ice });
+            }
+            let s = queue_screen(&mut app);
+            assert!(s.contains("waiting on you · 0"), "{s}");
+            assert!(
+                s.contains("nothing waits on you") && s.contains("On ice (2)"),
+                "{s}"
+            );
+            assert!(app.flagged_tabs(&app.needs).is_empty());
+            // ⏎ opens it like any row.
+            press(&mut app, "\n");
+            assert!(!app.control_view && app.thread.is_some());
+        }
+    }
+
+    /// No answer from the relay: it stays on ice until #control, read
+    /// again, says; not there, it is an open ask again.
+    #[tokio::test]
+    async fn an_ice_mark_with_no_answer_is_settled_by_a_read() {
+        let me = nostr::Keys::generate();
+        let (mut app, _) = ask_app(&me);
+        let relay = relay::Relay::new("http://127.0.0.1:1", me, None).unwrap();
+        let (live_tx, _live_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut sync = sync::Sync::new(relay, live_tx, tx);
+        press(&mut app, "C");
+        queue_screen(&mut app);
+        press(&mut app, "zops\n");
+        let a = app.actions.pop().unwrap();
+        sync.run(&mut app, a);
+        handle(&mut app, &mut sync, rx.recv().await.unwrap(), &mut None);
+        assert!(matches!(app.actions[..], [Action::LoadControl]));
+        assert_eq!(app.iced_rows().len(), 1);
+        let ev = app.control_unsure[0].0.clone();
+        let mut stored = app.control_unsure.clone();
+        app.control_settle(&[ev], Instant::now());
+        assert_eq!(app.iced_rows().len(), 1);
+        app.control_unsure.append(&mut stored);
+        app.control_settle(&[], Instant::now());
+        assert!(app.iced_rows().is_empty() && app.needs_rows().len() == 3);
+        assert!(
+            said(&app).starts_with("not sent (on ice until "),
+            "{}",
+            said(&app)
+        );
     }
 }

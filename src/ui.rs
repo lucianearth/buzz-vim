@@ -28,6 +28,7 @@ const THUMB_MAX_ROWS: u16 = 12;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.needs = app.needs_rows();
+    app.iced = app.iced_rows();
     app.hits.clear();
     app.links.clear();
     app.texts.clear();
@@ -84,6 +85,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             | Mode::Help
             | Mode::Viewer
             | Mode::Quick
+            | Mode::Ice
             | Mode::Vote
             | Mode::Subscription
             | Mode::Switch
@@ -102,6 +104,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Viewer => draw_viewer(f, app, area),
         Mode::Hint => draw_hints(f, app),
         Mode::Quick => draw_quick(f, app, area),
+        Mode::Ice => control::draw_ice(f, app, area),
         Mode::Vote => draw_vote(f, app, area),
         Mode::Subscription => draw_subscription(f, app, area),
         Mode::Switch => draw_chanmode(f, app, area),
@@ -5395,6 +5398,7 @@ mod tests {
             Reset,
             Quick,
             Archive,
+            Ice,
             Vote,
             Subscription,
             Switch,

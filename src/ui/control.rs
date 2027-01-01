@@ -480,8 +480,15 @@ pub(super) fn draw_control(
 const QUEUE_TAIL: usize = 3;
 
 /// One queue row's lines: where, who and when, the one-liner; its thread's
-/// last messages; an ask's choices with their keys.
-fn queue_row(app: &App, r: &crate::needs::Row, picked: bool, w: usize) -> Vec<Line<'static>> {
+/// last messages, or on ice until when and why; an ask's choices with their
+/// keys.
+fn queue_row(
+    app: &App,
+    r: &crate::needs::Row,
+    ice: Option<&crate::ice::Ice>,
+    picked: bool,
+    w: usize,
+) -> Vec<Line<'static>> {
     use crate::control::{AskLevel, Health};
     use crate::needs::Reason;
     let mark = if picked {
@@ -517,7 +524,13 @@ fn queue_row(app: &App, r: &crate::needs::Row, picked: bool, w: usize) -> Vec<Li
     let rest = w.saturating_sub(width_of(&head));
     head.push(Span::styled(fit_words(&r.text, rest), theme::text()));
     let mut out = vec![Line::from(head)];
-    for m in r.tail(&app.store, QUEUE_TAIL) {
+    if let Some(i) = ice {
+        let back = crate::ice::day(i.until, crate::sync::now());
+        let line = format!("     until {back} · {}", i.reason);
+        out.push(Line::styled(clip(&line, w), theme::muted()));
+    }
+    let tail = if ice.is_some() { 0 } else { QUEUE_TAIL };
+    for m in r.tail(&app.store, tail) {
         let lead = vec![
             Span::styled("     │ ", theme::rule()),
             Span::styled(
@@ -548,24 +561,41 @@ fn queue_row(app: &App, r: &crate::needs::Row, picked: bool, w: usize) -> Vec<Li
 }
 
 /// The "waiting on you" queue (cd963ee5): every needs row, asks first (an
-/// fyi one last of them and not counted, it waits on nobody), each with its thread's last messages; what `C` opens on.
+/// fyi one last of them and not counted, it waits on nobody), each with its thread's last messages; what `C` opens on. Under them, not counted, the asks on ice.
 fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
     let rows = app.needs.clone();
-    app.queue_cursor = app.queue_cursor.min(rows.len().saturating_sub(1));
+    app.queue_cursor = app.queue_cursor.min(app.queue_len().saturating_sub(1));
     let n = rows.iter().filter(|r| r.reason.waits()).count();
     let leaf = format!("waiting on you · {n}");
-    let keys = "j k  ⏎ open  1-9 react  c cockpit  r reload";
+    let keys = "j k  ⏎ open  1-9 react  z ice  c cockpit  r reload";
     let area = breadcrumb(f, app, area, "control", &leaf, Some(keys.to_string()));
-    if rows.is_empty() {
+    if rows.is_empty() && app.iced.is_empty() {
         return draw_empty(f, app, area, "nothing waits on you");
     }
     let body = pad(area);
     let w = body.width as usize;
-    let blocks: Vec<Vec<Line<'static>>> = rows
+    let iced = app.iced.iter().map(|(r, ice)| (r, Some(ice)));
+    let mut blocks: Vec<Vec<Line<'static>>> = rows
         .iter()
+        .map(|r| (r, None))
+        .chain(iced)
         .enumerate()
-        .map(|(i, r)| queue_row(app, r, i == app.queue_cursor, w))
+        .map(|(i, (r, ice))| queue_row(app, r, ice, i == app.queue_cursor, w))
         .collect();
+    // The group's title goes with its first row.
+    if let Some(b) = blocks.get_mut(rows.len()) {
+        b.insert(
+            0,
+            Line::from(vec![
+                Span::styled(format!(" On ice ({})", app.iced.len()), theme::bright()),
+                Span::styled("    z takes one off", theme::faint()),
+            ]),
+        );
+        if rows.is_empty() {
+            let none = Line::styled(" nothing waits on you", theme::faint());
+            b.splice(0..0, [none, Line::raw("")]);
+        }
+    }
     // From the first row that still lets the picked one fit.
     let room = body.height.saturating_sub(2) as usize;
     let mut first = app.queue_cursor;
@@ -591,6 +621,33 @@ fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
     };
     lines.push(Line::styled(format!(" {quiet}"), theme::faint()));
     Paragraph::new(lines).render(body, f.buffer_mut());
+}
+
+/// `z`'s prompt: which ask, when it comes back as typed so far, and why.
+pub(super) fn draw_ice(f: &mut Frame, app: &mut App, area: Rect) {
+    let what = app
+        .ice_on
+        .as_deref()
+        .and_then(|id| app.control.note(id)?.details.as_ref().ok()?["what"].as_str())
+        .unwrap_or_default();
+    let title = format!(" on ice: {} ", clip(&crate::needs::one_line(what), 60));
+    let now = crate::sync::now();
+    let head = match crate::ice::parse(&app.ice_draft.text, now) {
+        Ok(i) => Line::styled(
+            format!(" comes back {}", crate::ice::day(i.until, now)),
+            theme::bright(),
+        ),
+        Err(_) if app.ice_draft.is_empty() => Line::styled(
+            format!(
+                " comes back in {} days, or end with \"until Friday\"",
+                crate::ice::DAYS
+            ),
+            theme::faint(),
+        ),
+        Err(why) => Line::styled(format!(" {why}"), theme::faint()),
+    };
+    let short = [("⏎", "put it on ice"), ("esc", "cancel")];
+    super::draw_box(f, area, title, head, &app.ice_draft, "why?", &short);
 }
 
 fn list_line(cells: Vec<Span<'static>>, picked: bool) -> Line<'static> {
@@ -621,7 +678,7 @@ fn draw_overview(f: &mut Frame, app: &mut App, area: Rect) {
     let mut y = body.y;
     let buf = f.buffer_mut();
     // The requests strip.
-    let all = app.control.card_requests().len();
+    let all = app.control.card_requests(crate::sync::now()).len();
     if reqs.is_empty() {
         let msg = if app.control.note_ids().is_empty() {
             format!(
