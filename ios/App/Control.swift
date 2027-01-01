@@ -190,7 +190,7 @@ private struct RequestStrip: View {
     let requests: [ControlRequest]
     let open: (ControlRequest) -> Void
     @Environment(\.theme) private var theme
-    /// The ask a swipe asked about: the Ice sheet is up.
+    /// The ask its Ice button asked about: the Ice sheet is up.
     @State private var icing: ControlRequest?
 
     var body: some View {
@@ -200,8 +200,7 @@ private struct RequestStrip: View {
                 .font(.textBold)
                 .foregroundStyle(theme.warn)
             ForEach(requests, id: \.id) { r in
-                RequestBlock(client: client, request: r) { open(r) }
-                    .modifier(IceSwipe(label: "Ice", blocked: r.noIce) { icing = r })
+                RequestBlock(client: client, request: r, iceLabel: "Ice", ice: { icing = r }) { open(r) }
             }
         }
         .sheet(isPresented: Binding(get: { icing != nil }, set: { if !$0 { icing = nil } })) {
@@ -223,7 +222,7 @@ private struct RequestStrip: View {
 }
 
 /// The asks on ice, under the open ones and in no count: each with when it
-/// comes back and why. A swipe takes one off ice.
+/// comes back and why. Its button takes one off ice.
 private struct IcedGroup: View {
     let client: Client
     let iced: [ControlIced]
@@ -242,9 +241,9 @@ private struct IcedGroup: View {
                         .font(.small)
                         .foregroundStyle(theme.bright)
                         .lineLimit(4)
-                    RequestBlock(client: client, request: i.request) { open(i.request) }
+                    RequestBlock(client: client, request: i.request, iceLabel: "Take off ice",
+                                 ice: { off(i.request) }) { open(i.request) }
                 }
-                .modifier(IceSwipe(label: "Take off ice", blocked: i.request.noIce) { off(i.request) })
             }
         }
         .modifier(Card())
@@ -259,35 +258,6 @@ private struct IcedGroup: View {
         } catch {
             model.say(error.localizedDescription)
         }
-    }
-}
-
-/// A swipe left on an ask's row, or the same from a hold on it: Ice, or off
-/// it. Not `.swipeActions`: those need a List, and this page is a scroll
-/// view. Control is the last page, so a swipe left pages nowhere.
-private struct IceSwipe: ViewModifier {
-    let label: String
-    /// Why it can't ([`ControlRequest.noIce`]); a swipe then says so.
-    let blocked: String?
-    let act: () -> Void
-    @Environment(Model.self) private var model
-
-    func body(content: Content) -> some View {
-        content
-            .contentShape(Rectangle())
-            .contextMenu {
-                Button { run() } label: { Label(label, systemImage: "snowflake") }
-            }
-            // Simultaneous, as the header's drag: the page keeps scrolling.
-            .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { g in
-                if g.translation.width < -60 && abs(g.translation.height) < -g.translation.width / 2 {
-                    run()
-                }
-            })
-    }
-
-    private func run() {
-        if let blocked { model.say(blocked) } else { act() }
     }
 }
 
@@ -352,6 +322,10 @@ private struct IceSheet: View {
 private struct RequestBlock: View {
     let client: Client
     let request: ControlRequest
+    /// Ice, or off it: a button and not a swipe, which the pager under this
+    /// page takes. nil when the row has none.
+    var iceLabel = ""
+    var ice: (() -> Void)? = nil
     var open: (() -> Void)? = nil
     @Environment(Model.self) private var model
     @Environment(\.theme) private var theme
@@ -398,10 +372,26 @@ private struct RequestBlock: View {
                     .font(.small)
                     .foregroundStyle(theme.status(r.status))
             }
-            Text(footer(r))
-                .font(.small)
-                .foregroundStyle(theme.faint)
-                .lineLimit(1)
+            HStack {
+                Text(footer(r))
+                    .font(.small)
+                    .foregroundStyle(theme.faint)
+                    .lineLimit(1)
+                if let ice {
+                    Spacer()
+                    Button {
+                        if let why = r.noIce { model.say(why) } else { ice() }
+                    } label: {
+                        Label(iceLabel, systemImage: "snowflake")
+                            .font(.small)
+                            .foregroundStyle(theme.accent)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .layoutPriority(1)
+                }
+            }
         }
     }
 

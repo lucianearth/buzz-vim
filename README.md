@@ -135,8 +135,8 @@ metric), the newest hooks note's gauges (value, baseline, delta in its tone, 14 
 opens the topic's days, a day its note (the hooks note has its status by day, gauges, trend charts and
 tables; any other schema shows its details as JSON). Long details, like long messages in a channel, are
 shortened; tap "shortened · show all" for the whole text in a sheet. Pull down to read #control again.
-Swipe an ask left (or hold it) and pick Ice to set it aside with a reason, typed or dictated, as `z` does in the
-terminal: off the list and the badge, into "On ice" under the open requests, where the same swipe takes it off.
+Tap Ice (❄) under an ask to set it aside with a reason, typed or dictated, as `z` does in the
+terminal: off the list and the badge, into "On ice" under the open requests, where "Take off ice" puts it back.
 
 After the app dies while open (a crash, a hang, a jetsam kill), the next launch skips restoring
 the last tab and open threads. That launch, and one after a core panic or a MetricKit report, posts a crash
