@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use buzz_vim_core::control::{self, Board, Gauge, Health, Note, Tone, Unit};
 use buzz_vim_core::ice::{self, Ice};
+use buzz_vim_core::model::THUMBS_UP;
+use buzz_vim_core::reach::{self, Also, Kind, Reach};
 use buzz_vim_core::relay::refused;
 use nostr::{Event, EventId};
 use serde_json::Value;
@@ -134,6 +136,10 @@ pub struct ControlRequest {
     pub status: String,
     pub outcome: Option<String>,
     pub actions: Vec<ControlAction>,
+    /// What else a 👍 here does ("👍 also approves the big item: …"), or why
+    /// it doesn't: plain text, over the buttons. A tap hands it back to
+    /// `control_vote`.
+    pub also: Option<String>,
     /// The approvers by name; empty means anyone may vote.
     pub approvers: Vec<String>,
     /// Why you can't put it on ice or take it off; None when you can
@@ -388,6 +394,16 @@ pub(crate) fn request(
 ) -> ControlRequest {
     let st = board.status(n);
     let link = n.source_link();
+    // The 👍 on the merge card the row is about: a button after its own.
+    let i = n.actions.len();
+    let merge = board.also(n, i).map(|_| ControlAction {
+        index: i as u32,
+        name: reach::MERGE.into(),
+        emoji: THUMBS_UP.into(),
+        votes: 0,
+        mine: false,
+        blocked: board.can_vote(n, i, me).err(),
+    });
     // An ask's own words; None for any other request.
     let ask = |k: &str| n.ask_level().and(n.details.as_ref().ok()?[k].as_str());
     ControlRequest {
@@ -421,7 +437,9 @@ pub(crate) fn request(
                 mine: t.voters.iter().any(|v| v == me),
                 blocked: board.can_vote(n, i, me).err(),
             })
+            .chain(merge)
             .collect(),
+        also: board.reach_line(n),
         approvers: n.approvers.iter().map(|p| name(p)).collect(),
         no_ice: board.can_ice(n, me).err(),
         at: n.created_at,
@@ -833,11 +851,14 @@ const VOTE_HOLD: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub(crate) struct VoteHold {
     /// What places the strip's buttons, as last drawn: the loading and error
-    /// lines above it, and each row's id and vote counts.
+    /// lines above it, and the rows, those on ice after the others.
     above: (bool, Option<String>),
-    rows: Vec<(String, Vec<u32>)>,
+    rows: Vec<HeldRow>,
     until: Option<Instant>,
 }
+
+/// A row's id, its buttons' vote counts, its line over them, and its ice.
+type HeldRow = (String, Vec<u32>, Option<String>, Option<String>);
 
 /// A vote or an ice mark the relay gave no answer to.
 pub(crate) struct UnsureVote {
@@ -849,15 +870,13 @@ pub(crate) struct UnsureVote {
 fn voted(label: &str, ev: &Event) -> String {
     match is_ice(ev) {
         true => label.into(),
-        false => format!("voted {label} {}", ev.content),
+        false => format!("voted {} {label}", ev.content),
     }
 }
 
 fn not_voted(label: &str, ev: &Event, why: &str) -> String {
-    match is_ice(ev) {
-        true => format!("not sent ({label}): {why}"),
-        false => format!("vote not sent: {why}"),
-    }
+    let what = if is_ice(ev) { "" } else { "vote " };
+    format!("{what}not sent ({label}): {why}")
 }
 
 /// An ice mark is a reply; a vote is a reaction.
@@ -877,12 +896,13 @@ impl Engine {
             &today(),
             now(),
         );
-        let votes = |r: &ControlRequest| r.actions.iter().map(|a| a.votes).collect();
-        let rows: Vec<_> = o
-            .requests
-            .iter()
-            .chain(o.iced.iter().map(|i| &i.request))
-            .map(|r| (r.id.clone(), votes(r)))
+        let row = |r: &ControlRequest, ice| {
+            let votes = r.actions.iter().map(|a| a.votes).collect();
+            (r.id.clone(), votes, r.also.clone(), ice)
+        };
+        let iced = o.iced.iter();
+        let rows: Vec<HeldRow> = (o.requests.iter().map(|r| row(r, None)))
+            .chain(iced.map(|i| row(&i.request, Some(i.line.clone()))))
             .collect();
         let above = (o.loaded, o.error.clone());
         if (&above, &rows) != (&self.vote_hold.above, &self.vote_hold.rows) {
@@ -966,6 +986,7 @@ impl Engine {
                 self.control.loaded = true;
                 self.control.error = None;
                 self.control_tail(&self.control.reaction_targets());
+                self.read_reach(true);
                 self.want_profiles(want);
             }
             Err(e) => {
@@ -997,11 +1018,40 @@ impl Engine {
         if control::follows_reactions(ev) {
             // A new note or ask ping: follow its reactions too.
             self.control_tail(&self.control.reaction_targets());
+            self.read_reach(false);
         }
         self.want_profiles([ev.pubkey.to_hex()]);
     }
 
-    pub(crate) fn vote(&mut self, note: &str, action: u32, at: Instant) -> Result<(), BuzzError> {
+    /// What else the open asks' 👍 reach (`every`: also those read before).
+    fn read_reach(&self, every: bool) {
+        let asks = self.control.reaching(every);
+        if asks.is_empty() {
+            return;
+        }
+        let (r, trust) = (self.relay.clone(), self.checklists.trust.clone());
+        self.spawn(async move { Msg::Reach(reach::read(&r, &asks, &trust, now()).await) });
+    }
+
+    /// Within a second of a vote, an ice mark or a move of the buttons.
+    fn held(&self, at: Instant) -> Result<(), BuzzError> {
+        if self.vote_hold.until.is_some_and(|t| at < t) {
+            return Err(BuzzError::Failed(
+                "tap ignored: too soon after a vote or a change".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `shown`: the row's [`ControlRequest::also`] as it was on screen. The
+    /// tap sends what that says, or nothing.
+    pub(crate) fn vote(
+        &mut self,
+        note: &str,
+        action: u32,
+        shown: Option<&str>,
+        at: Instant,
+    ) -> Result<(), BuzzError> {
         let me = self.me();
         let n = self
             .control
@@ -1011,14 +1061,22 @@ impl Engine {
         self.control
             .can_vote(n, i, &me)
             .map_err(BuzzError::Failed)?;
-        if self.vote_hold.until.is_some_and(|t| at < t) {
+        self.held(at)?;
+        if self.control.reach_line(n).as_deref() != shown {
             return Err(BuzzError::Failed(
-                "tap ignored: too soon after a vote or a change".into(),
+                "tap ignored: what it approves changed, look again".into(),
             ));
         }
-        let a = n.actions[i].clone();
+        let also = self.control.also(n, i).map(|a| (n.clone(), a.clone()));
+        if let Some((n, a)) = also.clone().filter(|(_, a)| a.kind == Kind::MergeCard) {
+            self.approve(n, a);
+            self.vote_hold.until = Some(at + VOTE_HOLD);
+            return Ok(());
+        }
+        let emoji = n.actions[i].emoji.clone();
+        let label = self.control.vote_label(n, i);
         let id = EventId::from_hex(note).map_err(|e| BuzzError::Failed(e.to_string()))?;
-        let ev = buzz_sdk::build_reaction(id, &a.emoji)
+        let ev = buzz_sdk::build_reaction(id, &emoji)
             .map_err(anyhow::Error::from)
             .and_then(|b| self.relay.sign(b))?;
         // Counted at once, so a second tap is refused (one vote per
@@ -1026,8 +1084,39 @@ impl Engine {
         // or turns out not to have it ([`Engine::on_voted`]).
         self.control.apply(&ev);
         self.vote_hold.until = Some(at + VOTE_HOLD);
-        self.send_vote(ev, a.name);
+        if let Some((n, a)) = &also {
+            let sending = Reach::Sending(a.clone());
+            self.control.reach.insert(n.id.clone(), sending);
+        }
+        self.send_vote(ev, label, also);
         Ok(())
+    }
+
+    /// The 👍 on the merge card an ask is about; the ask stays as it is.
+    fn approve(&mut self, ask: Note, also: Also) {
+        let sending = Reach::Sending(also.clone());
+        self.control.reach.insert(ask.id.clone(), sending);
+        let (r, trust) = (self.relay.clone(), self.checklists.trust.clone());
+        self.spawn(async move {
+            let (reach, said) = reach::approve(&r, &ask, &also, &trust, now()).await;
+            Msg::Approved {
+                ask: ask.id,
+                reach,
+                said,
+            }
+        });
+    }
+
+    /// Take an ask off ice, unless the tap came too soon ([`VoteHold`]).
+    fn unice(&mut self, note: &str, at: Instant) -> Result<String, BuzzError> {
+        self.held(at)?;
+        let off = Ice {
+            until: 0,
+            reason: String::new(),
+        };
+        let said = self.ice(note, &off)?;
+        self.vote_hold.until = Some(at + VOTE_HOLD);
+        Ok(said)
     }
 
     /// Put an ask on ice or take it off (`ice.until` 0). On the board at
@@ -1041,19 +1130,21 @@ impl Engine {
         let ev = self.relay.sign(b)?;
         self.control.apply(&ev);
         let label = ice.label(at);
-        self.send_vote(ev, label.clone());
+        self.send_vote(ev, label.clone(), None);
         Ok(label)
     }
 
-    /// Publish a vote or an ice mark; [`Engine::on_voted`] gets the answer.
-    fn send_vote(&self, ev: Event, label: String) {
-        let r = self.relay.clone();
+    /// Publish a vote or an ice mark, and the 👍 on the big item the vote
+    /// also approves; [`Engine::on_voted`] gets the answer.
+    fn send_vote(&self, ev: Event, label: String, also: Option<(Note, Also)>) {
+        let (r, trust) = (self.relay.clone(), self.checklists.trust.clone());
         self.spawn(async move {
-            let result = r.publish(&ev).await;
+            let (result, label, reach) = reach::vote(&r, &ev, label, also, &trust, now()).await;
             Msg::Voted {
                 event: Box::new(ev),
                 label,
                 result,
+                reach,
             }
         });
     }
@@ -1148,13 +1239,17 @@ impl Client {
 
     /// Vote for a request's action: its declared emoji as a reaction. Errs
     /// at once when you can't (closed, not an approver, voted already, or
-    /// within a second of a vote or a move of the buttons);
+    /// within a second of a vote or a move of the buttons, or the row no
+    /// longer says what it did: `also`, [`ControlRequest::also`] as shown);
     /// how the send went comes as a notice.
-    pub fn control_vote(&self, note: String, action: u32) -> Result<(), BuzzError> {
-        self.engine
-            .lock()
-            .unwrap()
-            .vote(&note, action, Instant::now())
+    pub fn control_vote(
+        &self,
+        note: String,
+        action: u32,
+        also: Option<String>,
+    ) -> Result<(), BuzzError> {
+        let mut e = self.engine.lock().unwrap();
+        e.vote(&note, action, also.as_deref(), Instant::now())
     }
 
     /// Put an ask on ice, for the reason typed ("waiting on legal until
@@ -1166,13 +1261,11 @@ impl Client {
         self.engine.lock().unwrap().ice(&note, &ice)
     }
 
-    /// Take an ask off ice.
+    /// Take an ask off ice. Errs within a second of a vote, of the last one
+    /// taken off or of a move of the buttons.
     pub fn control_unice(&self, note: String) -> Result<String, BuzzError> {
-        let off = Ice {
-            until: 0,
-            reason: String::new(),
-        };
-        self.engine.lock().unwrap().ice(&note, &off)
+        let mut e = self.engine.lock().unwrap();
+        e.unice(&note, Instant::now())
     }
 
     /// The ice sheet's line while `text` is typed: when the ask comes back,
@@ -1195,6 +1288,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     /// Channel ids by name in tests: "#" and the id.
     fn chan(c: &str) -> String {
@@ -1756,14 +1850,16 @@ mod tests {
         assert_eq!(e.control.open_requests().len(), 2);
 
         let id = mine.id.to_hex();
-        assert!(e.vote(&id, 0, Instant::now()).is_ok());
+        assert!(e.vote(&id, 0, None, Instant::now()).is_ok());
         assert!(
-            matches!(e.vote(&id, 3, Instant::now()), Err(BuzzError::Failed(m)) if m == "this request has 1 actions")
+            matches!(e.vote(&id, 3, None, Instant::now()), Err(BuzzError::Failed(m)) if m == "this request has 1 actions")
         );
-        assert!(matches!(e.vote(&theirs.id.to_hex(), 0, Instant::now()),
-            Err(BuzzError::Failed(m)) if m == "only the note's approvers can vote on it"));
         assert!(
-            matches!(e.vote(&"cd".repeat(32), 0, Instant::now()), Err(BuzzError::Failed(m)) if m == "that note isn't loaded")
+            matches!(e.vote(&theirs.id.to_hex(), 0, None, Instant::now()),
+            Err(BuzzError::Failed(m)) if m == "only the note's approvers can vote on it")
+        );
+        assert!(
+            matches!(e.vote(&"cd".repeat(32), 0, None, Instant::now()), Err(BuzzError::Failed(m)) if m == "that note isn't loaded")
         );
 
         // The relay took it: the vote counts and a second one is refused.
@@ -1775,8 +1871,8 @@ mod tests {
         let o = overview(&e.control, &me, &name, &chan, TODAY, NOW);
         let r = o.requests.iter().find(|r| r.id == id).unwrap();
         assert_eq!((r.actions[0].votes, r.actions[0].mine), (1, true));
-        assert!(e.vote(&id, 0, Instant::now()).is_err());
-        assert_eq!(e.notices.last().map(String::as_str), Some("voted stage 🚀"));
+        assert!(e.vote(&id, 0, None, Instant::now()).is_err());
+        assert_eq!(e.notices.last().map(String::as_str), Some("voted 🚀 stage"));
         // A refused one says so and counts nothing.
         e.on_voted(
             &v,
@@ -1785,7 +1881,7 @@ mod tests {
         );
         assert_eq!(
             e.notices.last().map(String::as_str),
-            Some("vote not sent: relay rejected: no")
+            Some("vote not sent (stage): relay rejected: no")
         );
     }
 
@@ -1811,14 +1907,14 @@ mod tests {
         );
         e.on_control_live(&req);
         let id = req.id.to_hex();
-        assert!(e.vote(&id, 0, Instant::now()).is_ok());
+        assert!(e.vote(&id, 0, None, Instant::now()).is_ok());
         // Before the relay answers: a double tap, or the decline beside it,
         // is refused, and both buttons say so.
         assert!(
-            matches!(e.vote(&id, 0, Instant::now()), Err(BuzzError::Failed(m)) if m == "you already voted approve")
+            matches!(e.vote(&id, 0, None, Instant::now()), Err(BuzzError::Failed(m)) if m == "you already voted approve")
         );
         assert!(
-            matches!(e.vote(&id, 1, Instant::now()), Err(BuzzError::Failed(m)) if m == "you already voted approve")
+            matches!(e.vote(&id, 1, None, Instant::now()), Err(BuzzError::Failed(m)) if m == "you already voted approve")
         );
         let o = overview(&e.control, &me, &name, &chan, TODAY, NOW);
         let r = o.requests.iter().find(|r| r.id == id).unwrap();
@@ -1937,7 +2033,7 @@ mod tests {
         e.conn = crate::Conn::Online;
         e.on_control(CH.into(), Ok((asks.to_vec(), vec![])));
         assert_eq!(e.open_request_count(), Some(2));
-        assert!(e.vote(&id, 0, Instant::now()).is_ok());
+        assert!(e.vote(&id, 0, None, Instant::now()).is_ok());
         assert_eq!(e.open_request_count(), Some(1), "gone at the tap");
         // Until the app has said how it went.
         while e.notices.is_empty() || e.control_loading {
@@ -1961,7 +2057,7 @@ mod tests {
         let (id, mut e) = voted_on(Vote::Duplicate);
         let (open, badge) = open_now(&mut e);
         assert!(!open.contains(&id) && open.len() == 1 && badge == Some(1));
-        assert_eq!(e.notices, ["voted yes 👍"]);
+        assert_eq!(e.notices, ["voted 👍 yes"]);
     }
 
     #[test]
@@ -1970,7 +2066,7 @@ mod tests {
             let (id, mut e) = voted_on(how);
             let (open, badge) = open_now(&mut e);
             assert!(!open.contains(&id) && open.len() == 1 && badge == Some(1));
-            assert_eq!(e.notices, ["voted yes 👍"]);
+            assert_eq!(e.notices, ["voted 👍 yes"]);
         }
     }
 
@@ -1982,7 +2078,7 @@ mod tests {
         let (open, badge) = open_now(&mut e);
         assert!(open.contains(&id) && open.len() == 2 && badge == Some(2));
         assert_eq!(e.notices.len(), 1);
-        assert!(e.notices[0].starts_with("vote not sent: "));
+        assert!(e.notices[0].starts_with("vote not sent (yes): "));
     }
 
     #[test]
@@ -1999,7 +2095,7 @@ mod tests {
         // The live tail brings it: it was stored.
         e.on_control_live(&v);
         assert!(e.votes_unsure.is_empty());
-        assert_eq!(e.notices.last().unwrap(), "voted yes 👍");
+        assert_eq!(e.notices.last().unwrap(), "voted 👍 yes");
         assert!(!open_now(&mut e).0.contains(&id));
     }
 
@@ -2009,7 +2105,10 @@ mod tests {
         assert!(!e.control_open, "no read needed");
         let (open, badge) = open_now(&mut e);
         assert!(open.contains(&id) && open.len() == 2 && badge == Some(2));
-        assert_eq!(e.notices, ["vote not sent: relay rejected event: blocked"]);
+        assert_eq!(
+            e.notices,
+            ["vote not sent (yes): relay rejected event: blocked"]
+        );
     }
 
     /// Ice as the terminal's: off the list and the badge at the tap, in the
@@ -2096,34 +2195,225 @@ mod tests {
         let t = Instant::now();
         assert_eq!(e.control_screen(t).requests.len(), 4);
         // The rows have only just appeared.
-        held(e.vote(&id(2), 0, t + ms(999)));
+        held(e.vote(&id(2), 0, None, t + ms(999)));
         // Refused for its own reason: that starts no wait.
         let t = t + ms(1000);
-        assert!(e.vote(&theirs.id.to_hex(), 0, t).is_err());
-        assert!(e.vote(&id(2), 0, t).is_ok());
+        assert!(e.vote(&theirs.id.to_hex(), 0, None, t).is_err());
+        assert!(e.vote(&id(2), 0, None, t).is_ok());
         // The second tap, before and after the redraw that moves the rows.
-        held(e.vote(&id(1), 0, t + ms(20)));
+        held(e.vote(&id(1), 0, None, t + ms(20)));
         assert_eq!(e.control_screen(t + ms(50)).requests.len(), 3);
-        held(e.vote(&id(1), 0, t + ms(1049)));
+        held(e.vote(&id(1), 0, None, t + ms(1049)));
         // A redraw of the same rows doesn't make the wait longer.
         e.control_screen(t + ms(1000));
-        assert!(e.vote(&id(1), 0, t + ms(1050)).is_ok());
+        assert!(e.vote(&id(1), 0, None, t + ms(1050)).is_ok());
         // An ask that arrives moves the rows too.
         let t = t + ms(5000);
         e.control_screen(t);
         let last = ask(&me, NOW + 4);
         e.on_control_live(&last);
         e.control_screen(t + ms(2000));
-        held(e.vote(&id(0), 0, t + ms(2300)));
+        held(e.vote(&id(0), 0, None, t + ms(2300)));
         // So does an error drawn above them, or the loading line going.
         e.control.error = Some("no".into());
         e.control_screen(t + ms(4000));
-        held(e.vote(&id(0), 0, t + ms(4999)));
-        assert!(e.vote(&id(0), 0, t + ms(5000)).is_ok());
+        held(e.vote(&id(0), 0, None, t + ms(4999)));
+        assert!(e.vote(&id(0), 0, None, t + ms(5000)).is_ok());
         e.control_screen(t + ms(5010));
         e.control.loaded = true;
         e.control_screen(t + ms(7000));
-        held(e.vote(&last.id.to_hex(), 0, t + ms(7999)));
+        held(e.vote(&last.id.to_hex(), 0, None, t + ms(7999)));
+    }
+
+    /// An engine whose relay is never there, with `n` open asks, the newest
+    /// first, and who it is.
+    fn asks_offline(
+        n: u64,
+        source: &str,
+        d: &Value,
+        actions: &[[&str; 2]],
+    ) -> (Engine, Vec<String>) {
+        let me = Keys::generate();
+        let mut e = crate::tests::engine();
+        e.relay = buzz_vim_core::relay::Relay::new("ws://127.0.0.1:1", me.clone(), None).unwrap();
+        e.store.me = me.public_key().to_hex();
+        let op = e.me();
+        let mut tags = vec![vec![TAG_APPROVER, &op]];
+        tags.extend(actions.iter().map(|[n, e]| vec![TAG_ACTION, n, e]));
+        let bot = Keys::generate();
+        let mut ids = vec![];
+        for i in 0..n {
+            let a = note_ev(
+                &bot,
+                "ask",
+                "ask/1",
+                TODAY,
+                source,
+                now() - 100 - i,
+                d,
+                &tags,
+            );
+            e.on_control_live(&a);
+            ids.push(a.id.to_hex());
+        }
+        (e, ids)
+    }
+
+    const TOO_SOON: &str = "tap ignored: too soon after a vote or a change";
+
+    fn why<T>(r: Result<T, BuzzError>) -> String {
+        match r {
+            Err(BuzzError::Failed(m)) => m,
+            _ => "sent".into(),
+        }
+    }
+
+    /// The On ice group's buttons move too: a change in it holds votes, and
+    /// "Take off ice", for a second, as does taking one off.
+    #[test]
+    fn a_change_in_the_on_ice_group_holds_votes_and_take_off_ice() {
+        let _g = crate::RT.enter();
+        let d = json!({"level": "waiting", "what": "w", "do": "d", "cost": "c",
+            "channel": "2130646b-d6c8-4ec3-93e3-36f77bee1a37", "link": "l"});
+        let (mut e, ids) = asks_offline(3, "t", &d, &[["no", "👎"]]);
+        let on = |e: &mut Engine, i: usize, why: &str| {
+            let ice = ice::parse(why, now()).unwrap();
+            e.ice(&ids[i], &ice).unwrap();
+        };
+        let ms = Duration::from_millis;
+        let t = Instant::now();
+        let seen = |e: &mut Engine, at| {
+            let o = e.control_screen(at);
+            (o.requests.len(), o.iced.len())
+        };
+        assert_eq!(seen(&mut e, t), (3, 0));
+        // The last row goes on ice: the rows keep their order, and still
+        // its buttons move into the group.
+        on(&mut e, 2, "legal");
+        assert_eq!(seen(&mut e, t + ms(2000)), (2, 1));
+        assert_eq!(why(e.vote(&ids[0], 0, None, t + ms(2999))), TOO_SOON);
+        assert_eq!(why(e.unice(&ids[2], t + ms(2999))), TOO_SOON);
+        // Another reason for it: its line may wrap otherwise.
+        on(&mut e, 2, "legal, who are away");
+        seen(&mut e, t + ms(4000));
+        assert_eq!(why(e.vote(&ids[0], 0, None, t + ms(4999))), TOO_SOON);
+        on(&mut e, 1, "ops");
+        assert_eq!(seen(&mut e, t + ms(6000)), (1, 2));
+        assert_eq!(seen(&mut e, t + ms(6900)), (1, 2));
+        // One off ice, and the quick second tap on what slid under it,
+        // before and after the redraw. Nor does it answer an ask.
+        let t = t + ms(7000);
+        assert_eq!(why(e.unice(&ids[1], t)), "sent");
+        assert_eq!(why(e.unice(&ids[2], t + ms(200))), TOO_SOON);
+        assert_eq!(seen(&mut e, t + ms(300)), (2, 1));
+        assert_eq!(why(e.unice(&ids[2], t + ms(1299))), TOO_SOON);
+        assert_eq!(why(e.vote(&ids[0], 0, None, t + ms(1299))), TOO_SOON);
+        assert_eq!(why(e.unice(&ids[2], t + ms(1300))), "sent");
+        assert_eq!(seen(&mut e, t + ms(1400)), (3, 0));
+    }
+
+    fn also(kind: reach::Kind) -> Also {
+        Also {
+            kind,
+            target: "ab".repeat(32),
+            title: "The **Pencil**".into(),
+        }
+    }
+
+    /// Until the app has said how it went.
+    fn until_said(e: &mut Engine, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Msg>) -> String {
+        while e.notices.is_empty() {
+            let m = async { tokio::time::timeout(Duration::from_secs(60), rx.recv()).await };
+            e.handle(crate::RT.block_on(m).unwrap().unwrap());
+        }
+        e.notices.remove(0)
+    }
+
+    /// The row says what its 👍 also approves; a tap sends that, or nothing
+    /// when the row on screen said something else.
+    #[test]
+    fn a_big_item_s_row_says_so_and_a_tap_on_an_older_row_sends_nothing() {
+        let _g = crate::RT.enter();
+        let ch = "2130646b-d6c8-4ec3-93e3-36f77bee1a37";
+        let link = format!("buzz://message?channel={ch}&id={}", "ab".repeat(32));
+        let d = json!({"level": "waiting", "what": "Start it?", "do": "d", "cost": "c",
+            "channel": ch, "link": link});
+        let (mut e, ids) = asks_offline(2, "t", &d, &[["ok", "👍"]]);
+        e.checklists.trust.owner = e.me();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        e.tx = tx;
+        let ms = Duration::from_millis;
+        let t = Instant::now();
+        assert_eq!(e.control_screen(t).requests[0].also, None);
+        let id = ids[0].clone();
+        let a = also(reach::Kind::BigItem);
+        let read = HashMap::from([(id.clone(), Reach::Also(a.clone()))]);
+        e.handle(Msg::Reach(read));
+        // Tapped before the row was drawn again, long after the last change.
+        let t = t + ms(5000);
+        let changed = "tap ignored: what it approves changed, look again";
+        assert_eq!(why(e.vote(&id, 0, None, t)), changed);
+        let r = e.control_screen(t).requests.remove(0);
+        let line = "👍 also approves the big item: The **Pencil**";
+        assert_eq!(r.also.as_deref(), Some(line));
+        assert_eq!(r.actions.len(), 1);
+        // The line moved the buttons.
+        assert_eq!(
+            why(e.vote(&id, 0, r.also.as_deref(), t + ms(999))),
+            TOO_SOON
+        );
+        assert_eq!(why(e.vote(&id, 0, r.also.as_deref(), t + ms(1000))), "sent");
+        assert_eq!(e.control.reach[&id], Reach::Sending(a));
+        // The ask's vote may have landed; the big item's 👍 was never sent,
+        // and both are said.
+        e.notices.clear();
+        while e.votes_unsure.is_empty() {
+            let m = crate::RT.block_on(rx.recv()).unwrap();
+            e.handle(m);
+        }
+        let label = &e.votes_unsure[0].label;
+        let want = "ok; the big item is NOT approved: couldn't check it first: ";
+        assert!(label.starts_with(want), "{label}");
+        assert!(matches!(e.control.reach[&id], Reach::Unread(..)));
+    }
+
+    #[test]
+    fn a_merge_card_s_row_has_its_own_approve_button() {
+        let _g = crate::RT.enter();
+        let d = json!({"level": "waiting", "what": "On the merge card, not on this row: x",
+            "do": "d", "cost": "c", "channel": "2130646b-d6c8-4ec3-93e3-36f77bee1a37", "link": "l"});
+        let (mut e, ids) = asks_offline(1, "conversation", &d, &[["dismiss", "✖️"]]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        e.tx = tx;
+        let id = ids[0].clone();
+        let t = Instant::now();
+        assert_eq!(e.control_screen(t).requests[0].actions.len(), 1);
+        assert_eq!(why(e.vote(&id, 1, None, t)), "this request has 1 actions");
+        let a = also(reach::Kind::MergeCard);
+        e.control.reach.insert(id.clone(), Reach::Also(a));
+        let r = e.control_screen(t).requests.remove(0);
+        let b = &r.actions[1];
+        assert_eq!(
+            (b.index, b.name.as_str(), b.emoji.as_str()),
+            (1, "approve merge", "👍")
+        );
+        let (name, line) = (b.blocked.clone(), "👍 approve merge: The **Pencil**");
+        assert_eq!((name, r.also.as_deref()), (None, Some(line)));
+        let t = t + VOTE_HOLD;
+        assert_eq!(why(e.vote(&id, 1, Some(line), t)), "sent");
+        // Nothing on the ask: it stays open, its button gone meanwhile.
+        let r = e.control_screen(t).requests.remove(0);
+        assert_eq!((r.status.as_str(), r.actions.len()), ("open", 1));
+        assert_eq!(
+            r.also.as_deref(),
+            Some("sending your 👍 to the merge card…")
+        );
+        assert!(e.vote(&id, 1, r.also.as_deref(), t + VOTE_HOLD).is_err());
+        let said = until_said(&mut e, &mut rx);
+        assert!(
+            said.starts_with("the merge card is NOT approved: "),
+            "{said}"
+        );
     }
 
     /// The badge is the strip's own count, and nothing until it is known.

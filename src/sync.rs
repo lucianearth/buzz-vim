@@ -1,7 +1,7 @@
 //! Relay IO: turns `Action`s into requests and folds the answers back into
 //! the app. Every request runs as its own task and reports on `Msg`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ use crate::control;
 use crate::live::Cmd;
 use crate::model::{self, Applied};
 use crate::needs;
+use crate::reach::{self, Also, Reach};
 use crate::readstate::{self, ReadState};
 use crate::relay::{BlobDescriptor, Relay};
 use crate::sections::{self, Lanes};
@@ -130,6 +131,16 @@ pub enum Msg {
         event: Box<Event>,
         label: String,
         result: anyhow::Result<()>,
+        /// The ask's, when the vote went for a big item too.
+        reach: Option<(String, Reach)>,
+    },
+    /// What else the open asks' 👍 reach.
+    Reach(HashMap<String, Reach>),
+    /// The 👍 on an ask's merge card went out, or didn't: `said` how.
+    Approved {
+        ask: String,
+        reach: Reach,
+        said: String,
     },
     /// A dropped file (`label` is its path) or the clipboard, read.
     Attachment {
@@ -800,7 +811,9 @@ impl Sync {
                 target,
                 emoji,
                 label,
-            } => self.react(app, target, emoji, label),
+                also,
+            } => self.react(app, target, emoji, label, also),
+            Action::Approve { ask, also } => self.approve(app, ask, also),
             Action::Ice { target, ice } => self.ice(app, target, ice),
             Action::SetSubscription { edit, label } => self.fetch_subscription(app, edit, label),
             Action::SendQuick {
@@ -1142,8 +1155,41 @@ impl Sync {
         });
     }
 
-    /// A vote on a control request: the action's emoji as a reaction.
-    fn react(&mut self, app: &mut App, target: String, emoji: String, label: String) {
+    /// What else the open asks' 👍 reach (`every`: also those read before).
+    pub fn read_reach(&self, app: &App, every: bool) {
+        let asks = app.control.reaching(every);
+        if asks.is_empty() {
+            return;
+        }
+        let (r, trust) = (self.relay.clone(), app.checklists.trust.clone());
+        self.spawn(async move { Msg::Reach(reach::read(&r, &asks, &trust, now()).await) });
+    }
+
+    /// The 👍 on the merge card an ask is about; the ask stays as it is.
+    fn approve(&mut self, app: &mut App, ask: String, also: Also) {
+        let Some(n) = app.control.note(&ask).cloned() else {
+            return;
+        };
+        app.say("sending 👍 to the merge card…");
+        let sending = Reach::Sending(also.clone());
+        app.control.reach.insert(ask.clone(), sending);
+        let (r, trust) = (self.relay.clone(), app.checklists.trust.clone());
+        self.spawn(async move {
+            let (reach, said) = reach::approve(&r, &n, &also, &trust, now()).await;
+            Msg::Approved { ask, reach, said }
+        });
+    }
+
+    /// A vote on a control request: the action's emoji as a reaction, and
+    /// with `also` the 👍 on its big item.
+    fn react(
+        &mut self,
+        app: &mut App,
+        target: String,
+        emoji: String,
+        label: String,
+        also: Option<Also>,
+    ) {
         let Ok(id) = EventId::from_hex(&target) else {
             app.control_sending.remove(&target);
             return;
@@ -1158,14 +1204,20 @@ impl Sync {
                 return app.say(format!("couldn't vote: {e}"));
             }
         };
-        app.say(format!("voting {label} {emoji}…"));
-        let r = self.relay.clone();
+        app.say(format!("voting {emoji} {label}…"));
+        let also = also.and_then(|a| Some((app.control.note(&target)?.clone(), a)));
+        if let Some((_, a)) = &also {
+            let sending = Reach::Sending(a.clone());
+            app.control.reach.insert(target, sending);
+        }
+        let (r, trust) = (self.relay.clone(), app.checklists.trust.clone());
         self.spawn(async move {
-            let result = r.publish(&ev).await;
+            let (result, label, reach) = reach::vote(&r, &ev, label, also, &trust, now()).await;
             Msg::Voted {
                 event: Box::new(ev),
                 label,
                 result,
+                reach,
             }
         });
     }
@@ -1193,6 +1245,7 @@ impl Sync {
                 event: Box::new(ev),
                 label,
                 result,
+                reach: None,
             }
         });
     }

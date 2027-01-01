@@ -18,7 +18,7 @@ mod ui;
 
 use buzz_vim_core::{
     chanmode, checklist, control, draft, ice, links, live, log, mention, model, needs, quick,
-    readstate, relay, routing, sections, subscription, telemetry, unread, usage,
+    reach, readstate, relay, routing, sections, subscription, telemetry, unread, usage,
 };
 
 use std::sync::Arc;
@@ -205,6 +205,7 @@ async fn run(
                                 // A new note or ask ping: follow its reactions too.
                                 let ch = app.control.channel.clone();
                                 sync.control_tail(&ch, &app.control.reaction_targets());
+                                sync.read_reach(&app, false);
                             }
                             sync.want_profiles([event.pubkey.to_hex()]);
                         }
@@ -391,6 +392,7 @@ fn handle(app: &mut App, sync: &mut Sync, msg: Msg, restore_active: &mut Option<
                     app.control = board;
                     app.control_settle(&evs, began);
                     sync.control_tail(&channel, &ids);
+                    sync.read_reach(app, true);
                     sync.want_profiles(want);
                 }
                 Err(e) => {
@@ -418,7 +420,16 @@ fn handle(app: &mut App, sync: &mut Sync, msg: Msg, restore_active: &mut Option<
             event,
             label,
             result,
-        } => app.control_voted(&event, &label, result),
+            reach,
+        } => {
+            app.control.reach.extend(reach);
+            app.control_voted(&event, &label, result)
+        }
+        Msg::Reach(read) => app.control.reached(read),
+        Msg::Approved { ask, reach, said } => {
+            app.control.reach.insert(ask, reach);
+            app.say(said);
+        }
         Msg::ModeSet {
             stored,
             label,
@@ -1085,6 +1096,74 @@ mod tests {
             press(&mut app, "\n");
             assert!(!app.control_view && app.thread.is_some());
         }
+    }
+
+    /// A row says what its 👍 also approves, the box before it goes out all
+    /// of it, and what is sent is what the box said.
+    #[tokio::test]
+    async fn a_row_s_thumb_also_approves_what_the_row_says() {
+        use reach::{Also, Kind, Reach};
+        let (mut app, [merge, aws]) = ask_app(&nostr::Keys::generate());
+        let also = |kind, title: &str| Also {
+            kind,
+            target: "ab".repeat(32),
+            title: title.into(),
+        };
+        let long = format!("The Pencil {}end", "and more words ".repeat(8));
+        let (big, card) = (
+            also(Kind::BigItem, &long),
+            also(Kind::MergeCard, "Fix (aei)"),
+        );
+        app.control.reached(
+            [
+                (merge.clone(), Reach::Also(big.clone())),
+                (aws.clone(), Reach::Also(card.clone())),
+            ]
+            .into(),
+        );
+        press(&mut app, "C");
+        let s = queue_screen(&mut app);
+        for want in [
+            "👍 also approves the big item: The Pencil",
+            "👍 approve merge: Fix (aei)",
+            " 3  👍 ",
+        ] {
+            // A wide character's second cell reads as a space.
+            assert!(s.replace("👍  ", "👍 ").contains(want), "{want}\n{s}");
+        }
+        if std::env::var_os("BUZZ_VIM_SHOT").is_some() {
+            println!("{s}");
+        }
+        press(&mut app, "1");
+        assert!(queue_screen(&mut app).contains("words end"), "never cut");
+        // It changed while the box was up: nothing goes out.
+        app.control.reach.insert(merge.clone(), Reach::Ask);
+        press(&mut app, "y");
+        assert!(app.actions.is_empty() && said(&app).contains("changed, look again"));
+        app.control
+            .reach
+            .insert(merge.clone(), Reach::Also(big.clone()));
+        press(&mut app, "1y");
+        assert!(
+            matches!(&app.actions[..], [Action::React { target, also: Some(a), .. }]
+            if *target == merge && *a == big)
+        );
+        app.actions.clear();
+        // The ask's other choice is only the ask's; 3 is the merge card's.
+        press(&mut app, "j2y");
+        assert!(matches!(
+            &app.actions[..],
+            [Action::React { also: None, .. }]
+        ));
+        app.actions.clear();
+        app.control_sending.clear();
+        press(&mut app, "3");
+        assert!(queue_screen(&mut app).contains("Approve this merge?"));
+        press(&mut app, "y");
+        assert!(
+            matches!(&app.actions[..], [Action::Approve { ask, also: a }]
+            if *ask == aws && *a == card)
+        );
     }
 
     /// No answer from the relay: it stays on ice until #control, read

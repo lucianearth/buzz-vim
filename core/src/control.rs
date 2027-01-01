@@ -276,7 +276,7 @@ fn ask_emoji(content: &str) -> String {
 }
 
 /// What a reaction is on: its last `e` tag (NIP-25).
-fn reacted_to(ev: &Event) -> Option<&String> {
+pub(crate) fn reacted_to(ev: &Event) -> Option<&String> {
     tag_rows(ev, "e").filter_map(|s| s.get(1)).last()
 }
 
@@ -410,6 +410,9 @@ pub struct Board {
     reactions: HashMap<String, BTreeMap<String, Reaction>>,
     /// root id -> replies
     replies: HashMap<String, Vec<Reply>>,
+    /// What else each open ask's 👍 reaches, by its id, as last read
+    /// ([`crate::reach::read`]).
+    pub reach: HashMap<String, crate::reach::Reach>,
 }
 
 impl Board {
@@ -782,7 +785,7 @@ impl Board {
         if !note.is_request() && !note.actions.is_empty() {
             return Err("not a request: a malformed ask".into());
         }
-        if note.actions.get(action).is_none() {
+        if note.actions.get(action).is_none() && self.also(note, action).is_none() {
             return Err(if note.actions.is_empty() {
                 "not a request: this note declares no actions".into()
             } else {
@@ -2356,6 +2359,28 @@ mod tests {
         // Not the watcher's: ignored.
         let forged = thread_reply(&keys, &ask, &[&[TAG_ASK_GATE, "shown"]], 22);
         assert_eq!(hidden(&[&mark("hidden", 20), &forged]), (true, 0));
+    }
+
+    /// Hidden and on ice: in neither list, as nothing would bring it back at
+    /// the time the On ice group names.
+    #[test]
+    fn a_hidden_ask_on_ice_is_not_in_the_iced_group() {
+        let (bot, lucian) = (Keys::generate(), Keys::generate());
+        let op = lucian.public_key().to_hex();
+        let ask = ask_from(&bot, &op, "taskbot", &[], 10);
+        let gate =
+            |v: &str, at| as_watcher(thread_reply(&bot, &ask, &[&[TAG_ASK_GATE, v, "why"]], at));
+        let ice = thread_reply(&lucian, &ask, &[&[TAG_ASK_ICE, "500", "legal"]], 20);
+        let mut b = Board::new(CH);
+        let mut lists = |e: &Event| {
+            b.apply(e);
+            (b.iced(100).len(), b.card_requests(100).len())
+        };
+        assert_eq!(lists(&ask), (0, 1));
+        assert_eq!(lists(&ice), (1, 0));
+        assert_eq!(lists(&gate("hidden", 21)), (0, 0));
+        // Shown again: still on ice.
+        assert_eq!(lists(&gate("shown", 22)), (1, 0));
     }
 
     /// Whether the ask is on ice at each time, and the card's count then.
