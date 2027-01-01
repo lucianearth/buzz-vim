@@ -103,6 +103,25 @@ fn several(what: &str) -> bool {
     w.contains("things:") || w.contains("questions:") || w.matches('?').count() > 1
 }
 
+/// Whether an ask's line asks for the start of what it links: a yes to
+/// "drop the Pencil big item?" must not start it. Unsure is a no.
+fn to_start(what: &str) -> bool {
+    const GO: &[&str] = &[
+        "start", "approve", "thumbs", "👍", "ok", "okay", "go", "begin", "build",
+    ];
+    const NO: &[&str] = &[
+        "abandon", "after", "cancel", "close", "defer", "delay", "delete", "don", "drop", "hold",
+        "instead", "kill", "later", "no", "not", "park", "pause", "postpone", "reject", "remove",
+        "shelve", "skip", "stop", "until", "wait", "withdraw", "without",
+    ];
+    let w = what.to_lowercase();
+    let has = |list: &[&str]| {
+        w.split(|c: char| !c.is_alphanumeric() && c != '👍')
+            .any(|w| list.contains(&w))
+    };
+    has(GO) && !has(NO)
+}
+
 /// The ask's 👍 that says yes.
 fn yes(n: &Note) -> Option<usize> {
     n.actions.iter().position(|a| {
@@ -123,7 +142,7 @@ fn points_at(n: &Note) -> Option<(Kind, String, String)> {
         let (_, at) = field("do")?.trim().rsplit_once(CARD_AT)?;
         (ours && !at.contains(char::is_whitespace)).then_some((Kind::MergeCard, at))?
     } else {
-        yes(n).filter(|_| !several(what))?;
+        yes(n).filter(|_| !several(what) && to_start(what))?;
         (Kind::BigItem, link)
     };
     match target(link) {
@@ -186,17 +205,18 @@ pub fn reach(n: &Note, read: &[Event], trust: &Trust, me: &str, now: u64) -> Rea
             e.pubkey.to_hex() == REPOBOT
                 && matches!(last_words(e)[..], ["repobot-void:" | "repobot-result:", c, ..] if c == card)
         };
-        if read.iter().any(|e| ends(&e)) || now >= card.created_at.as_secs() + CARD_TTL {
-            return Reach::Over;
-        }
         let also = Also {
             kind,
             target: id.clone(),
             title,
         };
-        return match read.iter().any(|e| mine(&e)) {
-            true => Reach::Had(also),
-            false => Reach::Also(also),
+        // Theirs first: a merged card has both their 👍 and its end.
+        return if read.iter().any(|e| mine(&e)) {
+            Reach::Had(also)
+        } else if read.iter().any(|e| ends(&e)) || now >= card.created_at.as_secs() + CARD_TTL {
+            Reach::Over
+        } else {
+            Reach::Also(also)
         };
     }
     let Some(request) = message.filter(|m| m.content.starts_with(REQUEST)) else {
@@ -288,6 +308,23 @@ pub async fn read(relay: &Relay, asks: &[Note], trust: &Trust, now: u64) -> Hash
         .collect()
 }
 
+/// Whether the relay has the ask as still open, `me`'s own vote aside: it
+/// goes out along with a big item's 👍.
+async fn still_open(relay: &Relay, ask: &Note, me: &str) -> anyhow::Result<bool> {
+    let on = |kind: u16| json!({"kinds": [kind], "#e": [ask.id]});
+    let evs = relay
+        .query(&[json!({"ids": [ask.id]}), on(9), on(KIND_REACTION)])
+        .await?;
+    let note = evs.iter().find(|e| e.id.to_hex() == ask.id);
+    let mut b = Board::new(note.and_then(|e| tag(e, "h")).unwrap_or_default());
+    for e in &evs {
+        if e.kind.as_u16() == 9 || e.pubkey.to_hex() != me {
+            b.apply(e);
+        }
+    }
+    Ok(b.open_requests().iter().any(|n| n.id == ask.id))
+}
+
 /// Put the 👍 the row showed on its big item or merge card, once the relay,
 /// read again, still says the same. Where it stands then, and how it went
 /// in words: approved only when the relay has the 👍.
@@ -305,14 +342,24 @@ pub async fn approve(
     let (what, title) = (shown.kind.name(), &shown.title);
     let no = |why: &str| format!("{what} is NOT approved: {why} ({title})");
     let yes = || {
-        (
-            Reach::Had(shown.clone()),
-            format!("approved {what}: {title}"),
-        )
+        let said = match shown.kind {
+            Kind::BigItem => format!("approved {what}: {title}"),
+            Kind::MergeCard => format!("your 👍 is on {what}: {title}"),
+        };
+        (Reach::Had(shown.clone()), said)
     };
-    match look().await {
-        Reach::Also(a) if a == *shown => {}
-        Reach::Had(a) if a == *shown => return yes(),
+    let me = relay.keys.public_key().to_hex();
+    let (open, now_is) = tokio::join!(still_open(relay, ask, &me), look());
+    match now_is {
+        Reach::Had(a) if a.target == shown.target => return yes(),
+        Reach::Also(a) if a == *shown => match open {
+            Ok(true) => {}
+            Ok(false) => return (Reach::Ask, no("the ask was closed meanwhile")),
+            Err(e) => {
+                let said = no(&format!("couldn't check the ask first: {e}"));
+                return (Reach::Also(a), said);
+            }
+        },
         Reach::Unread(k, why) => {
             let said = no(&format!("couldn't check it first: {why}"));
             return (Reach::Unread(k, why), said);
@@ -327,14 +374,14 @@ pub async fn approve(
     if refused(&e) {
         return (Reach::Also(shown.clone()), no(&e.to_string()));
     }
-    // No answer: the relay may have it.
+    // No answer: the relay may have it, or store it yet. Only a 👍 that is
+    // there says something.
     match look().await {
-        Reach::Had(a) if a == *shown => yes(),
-        r @ Reach::Unread(..) => {
-            let said = format!("can't tell if {what} is approved: {e} ({title})");
-            (r, said)
-        }
-        r => (r, no(&e.to_string())),
+        Reach::Had(a) if a.target == shown.target => yes(),
+        r => (
+            r,
+            format!("can't tell if {what} is approved: {e} ({title})"),
+        ),
     }
 }
 
@@ -570,6 +617,14 @@ mod tests {
         for what in multi {
             assert_eq!(says(&big_ask(what), &read), Reach::Ask, "{what}");
         }
+        for what in [
+            "Drop the Pencil big item?",
+            "Don't start the Pencil yet?",
+            "Park the go for the Pencil until March?",
+            "Is the Pencil the right name?",
+        ] {
+            assert_eq!(says(&big_ask(what), &read), Reach::Ask, "{what}");
+        }
         // It links another message of that thread, or of another channel.
         let other = format!("buzz://message?channel={CH}&id={}&thread={REQ}", id('b'));
         for l in [other, link(CARDS, REQ), format!("buzz://channel/{CH}")] {
@@ -696,6 +751,10 @@ mod tests {
         ] {
             assert_eq!(with(end(REPOBOT, &line)), Reach::Over, "{line}");
         }
+        // Merged on their 👍: theirs, not over.
+        let merged = end(REPOBOT, &format!("repobot-result: card={CARD} ok=yes"));
+        let read = [c.clone(), thumb(DEFAULT_OWNER, CARD, "👍"), merged];
+        assert_eq!(says(&row(), &read), Reach::Had(merge()));
         let at = |now| {
             reach(
                 &row(),
@@ -759,9 +818,8 @@ mod tests {
         }
     }
 
-    /// A board with this ask, its 👍 reaching `r`.
-    fn board(n: &Note, r: Option<Reach>) -> Board {
-        let mut b = Board::new(DEFAULT_CHANNEL);
+    /// This ask as the relay has it.
+    fn ask_event(n: &Note) -> Event {
         let mut tags = vec![
             json!(["h", DEFAULT_CHANNEL]),
             json!(["control-topic", "ask"]),
@@ -772,7 +830,13 @@ mod tests {
         tags.extend(acts.map(|a| json!(["control-action", a.name, a.emoji])));
         let d = n.details.as_ref().unwrap();
         let text = format!("x\n\n{DETAILS_FENCE}\n{d}\n```");
-        b.apply(&ev(&n.id, DEFAULT_WATCHER, 9, AT, &text, json!(tags)));
+        ev(&n.id, DEFAULT_WATCHER, 9, AT, &text, json!(tags))
+    }
+
+    /// A board with this ask, its 👍 reaching `r`.
+    fn board(n: &Note, r: Option<Reach>) -> Board {
+        let mut b = Board::new(DEFAULT_CHANNEL);
+        b.apply(&ask_event(n));
         b.reach.extend(r.map(|r| (n.id.clone(), r)));
         b
     }
@@ -924,7 +988,7 @@ mod tests {
             owner: me.public_key().to_hex(),
             ..Trust::default()
         };
-        let (r, sent) = relay(evs, does, me);
+        let (r, sent) = relay([evs, vec![ask_event(n)]].concat(), does, me);
         let (reach, said) = approve(&r, n, shown, &trust, NOW).await;
         let sent = sent.lock().unwrap();
         for v in sent.iter() {
@@ -946,16 +1010,30 @@ mod tests {
             for does in [Does::Takes, Does::Duplicate, Does::Lost] {
                 let (reach, said, sent) = approving(&n, &a, evs.clone(), does).await;
                 assert_eq!((reach, sent), (Reach::Had(a.clone()), 1), "{does:?}");
-                assert_eq!(said, format!("approved {what}: {}", a.title));
+                let so = [
+                    format!("approved {what}: "),
+                    format!("your 👍 is on {what}: "),
+                ];
+                assert!(so.contains(&said.replace(&a.title, "")), "{said}");
             }
-            for does in [Does::Refuses, Does::Drops] {
+            for (does, want) in [
+                (Does::Refuses, format!("{what} is NOT approved: ")),
+                (Does::Drops, format!("can't tell if {what} is approved: ")),
+            ] {
                 let (reach, said, sent) = approving(&n, &a, evs.clone(), does).await;
                 assert_eq!((reach, sent), (Reach::Also(a.clone()), 1), "{does:?}");
-                assert!(
-                    said.starts_with(&format!("{what} is NOT approved: ")),
-                    "{said}"
-                );
+                assert!(said.starts_with(&want), "{said}");
             }
+            // Its agent closed the ask, which this app hasn't heard.
+            let tags = json!([
+                ["h", DEFAULT_CHANNEL],
+                ["e", n.id, "", "reply"],
+                ["control-status", "closed", "withdrawn"]
+            ]);
+            let close = ev(&id('9'), AGENT, 9, AT + 9, "found a bug", tags);
+            let closed = [evs.clone(), vec![close]].concat();
+            let (_, said, sent) = approving(&n, &a, closed, Does::Takes).await;
+            assert!(sent == 0 && said.contains("the ask was closed"), "{said}");
             let (reach, said, sent) = approving(&n, &a, evs, Does::Dies).await;
             assert!(matches!(reach, Reach::Unread(..)) && sent == 1);
             assert!(said.starts_with(&format!("can't tell if {what} is approved: ")));
@@ -1003,7 +1081,7 @@ mod tests {
                 "ok; the big item is NOT approved: relay rejected event: blocked",
             ),
         ] {
-            let (r, sent) = relay(big_read(), does, me.clone());
+            let (r, sent) = relay([big_read(), vec![ask_event(&n)]].concat(), does, me.clone());
             let on = EventId::from_hex(&n.id).unwrap();
             let v = r.sign(buzz_sdk::build_reaction(on, "👍").unwrap()).unwrap();
             let also = Some((n.clone(), big()));
