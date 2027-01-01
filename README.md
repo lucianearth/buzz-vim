@@ -67,8 +67,8 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
 - `C` opens on the "waiting on you" queue: every row that needs you (open asks first, the ask manager's
   conversation asks among them, then contested lists and people's mentions and DMs), each with its channel,
   who, when, the one-liner and its thread's last 3 messages (an fyi ask is listed last and not counted); an ask shows its choices, and a digit reacts
-  with one. `⏎` opens the row's thread at its message with the reply box open; `Esc` (twice once you've
-  typed) comes back to the queue. `c` flips to the cockpit and back.
+  with one. `⏎` opens the row's thread at its message (`i` to answer); `Backspace` comes back to the
+  queue. `c` flips to the cockpit and back.
 - The cockpit (`C` then `c`): the private #control channel's notes (`buzz control publish`, one per topic, day
   and source; the newest wins (asks excepted: each stays open until its own close rule closes it), a missing
   day is a gap). The overview is an ops cockpit: open requests on
