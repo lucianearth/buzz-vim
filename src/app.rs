@@ -107,6 +107,8 @@ pub struct Jump {
     pub selected: Option<String>,
     /// Open thread root and the reply picked in it.
     pub thread: Option<(String, Option<String>)>,
+    /// Opened from the "waiting on you" queue: going back shows it again.
+    pub queue: bool,
 }
 
 /// Things the user asked for that need the network. `main` executes them.
@@ -358,8 +360,6 @@ pub struct App {
     pub control_queue: bool,
     /// The queue row picked.
     pub queue_cursor: usize,
-    /// A thread opened from the queue: Esc goes back to it.
-    pub queue_return: bool,
     pub control: Board,
     /// The topic open (the day list), and the note open in it.
     pub control_topic: Option<String>,
@@ -505,7 +505,6 @@ impl App {
             control_view: false,
             control_queue: true,
             queue_cursor: 0,
-            queue_return: false,
             control: Board::new(crate::control::DEFAULT_CHANNEL),
             control_topic: None,
             control_note: None,
@@ -752,7 +751,6 @@ impl App {
     fn switch_tab(&mut self, i: usize) {
         self.routing_view = false;
         self.control_view = false;
-        self.queue_return = false;
         if i < self.tabs.len() && i != self.active {
             self.active = i;
             self.thread = None;
@@ -868,7 +866,6 @@ impl App {
         self.control_queue = true;
         self.control_note = None;
         self.control_topic = None;
-        self.queue_return = false;
         self.routing_view = false;
         self.agents_view = false;
         self.checklist_view = false;
@@ -964,25 +961,19 @@ impl App {
         self.control_queue && self.control_note.is_none() && self.control_topic.is_none()
     }
 
-    /// ⏎ on a queue row: its thread at its message, the reply box open;
-    /// Esc comes back.
+    /// ⏎ on a queue row: its thread at its message. Backspace comes back.
     fn queue_open(&mut self) {
         let Some(r) = self.needs.get(self.queue_cursor).cloned() else {
             return;
         };
+        let (here, steps) = (self.here(), self.jumps.len());
         self.follow(&r.link());
         if self.control_view {
             return;
         }
-        self.queue_return = true;
-        self.enter_insert();
-    }
-
-    fn back_to_queue(&mut self) {
-        if self.thread.is_some() {
-            self.close_thread();
-        }
-        self.open_control();
+        // The step back is to the queue, over where it was opened.
+        self.jumps.truncate(steps);
+        self.jumps.extend(here.map(|h| Jump { queue: true, ..h }));
     }
 
     /// Keys on the queue. True when the key was its own.
@@ -1417,6 +1408,7 @@ impl App {
                 .thread
                 .as_ref()
                 .map(|(_, r)| (r.clone(), self.thread_selected.clone())),
+            queue: false,
         })
     }
 
@@ -1438,6 +1430,7 @@ impl App {
                     selected: l.selected,
                     thread: l.thread,
                     channel,
+                    queue: false,
                 };
                 let newest = known.and_then(|c| c.timeline.last());
                 let here = self.here();
@@ -1483,7 +1476,13 @@ impl App {
 
     fn back(&mut self) {
         match self.jumps.pop() {
-            Some(j) => self.goto(j),
+            Some(j) => {
+                let queue = j.queue;
+                self.goto(j);
+                if queue {
+                    self.open_control();
+                }
+            }
             None => self.say("nowhere to go back to"),
         }
     }
@@ -1491,8 +1490,6 @@ impl App {
     fn goto(&mut self, j: Jump) {
         self.routing_view = false;
         self.control_view = false;
-        // Elsewhere now: Esc no longer means back to the queue.
-        self.queue_return = false;
         let left = self.current() != Some(j.channel.as_str());
         let i = match self.tabs.iter().position(|t| *t == j.channel) {
             Some(i) => i,
@@ -1766,7 +1763,6 @@ impl App {
         self.thread = None;
         self.thread_selected = None;
         self.focus = Pane::Timeline;
-        self.queue_return = false;
     }
 
     fn thumbs_up(&mut self) {
@@ -2221,10 +2217,6 @@ impl App {
                     self.draft_mut().clear();
                 }
                 self.mode = Mode::Normal;
-                // Opened from the queue with nothing written: straight back.
-                if self.queue_return && self.draft_ref().text.is_empty() {
-                    self.back_to_queue();
-                }
             }
             KeyCode::Tab if !cands.is_empty() => {
                 self.accept_mention();
@@ -2394,7 +2386,6 @@ impl App {
                 }
             }
             KeyCode::Char('r') => self.open_thread(true),
-            KeyCode::Esc if self.queue_return && !self.agents_view => self.back_to_queue(),
             KeyCode::Char('h') | KeyCode::Left | KeyCode::Esc if self.agents_view => {
                 self.agents_view = false;
             }
@@ -3729,8 +3720,8 @@ mod tests {
     }
 
     /// cd963ee5: `C` opens on the queue; `c` flips to the cockpit and
-    /// back; ⏎ opens the row's thread at its message with the reply box
-    /// open, and Esc comes back to the queue.
+    /// back; ⏎ opens the row's thread at its message in normal mode, and
+    /// Backspace, not Esc, comes back to the queue.
     #[test]
     fn c_opens_the_queue_and_enter_answers_a_row() {
         use crate::needs::{Reason, Row};
@@ -3763,30 +3754,47 @@ mod tests {
         assert!(!app.control_view);
         assert_eq!(app.thread, Some(("a".into(), "m1".into())));
         assert_eq!(app.thread_selected.as_deref(), Some("r1"));
-        assert_eq!(app.mode, Mode::Insert);
-        key(&mut app, KeyCode::Esc);
-        assert!(
-            app.control_view && app.on_queue(),
-            "Esc with nothing written"
-        );
-        assert_eq!(app.thread, None);
-        // Something written: Esc leaves the box, a second Esc goes back.
+        assert_eq!(app.mode, Mode::Normal, "no reply box until i");
+        key(&mut app, KeyCode::Backspace);
+        assert!(app.control_view && app.on_queue(), "⌫ goes back");
+        assert_eq!((&app.thread, app.jumps.len()), (&None, 0));
+        // Esc only leaves the reply box, written in or not.
+        for typed in [false, true] {
+            key(&mut app, KeyCode::Enter);
+            key(&mut app, KeyCode::Char('i'));
+            if typed {
+                key(&mut app, KeyCode::Char('x'));
+            }
+            key(&mut app, KeyCode::Esc);
+            assert_eq!(app.mode, Mode::Normal);
+            assert!(!app.control_view && app.thread.is_some());
+            key(&mut app, KeyCode::Backspace);
+            assert!(app.control_view && app.on_queue());
+        }
+        // Esc in the thread closes it, as any thread; never to the queue.
         key(&mut app, KeyCode::Enter);
-        key(&mut app, KeyCode::Char('x'));
         key(&mut app, KeyCode::Esc);
-        assert!(!app.control_view && app.mode == Mode::Normal);
-        key(&mut app, KeyCode::Esc);
+        assert!(!app.control_view && app.thread.is_none());
+        key(&mut app, KeyCode::Backspace);
+        assert!(app.on_queue() && app.control_view);
+        // A link followed from the ask: back to the ask, then to the queue.
+        key(&mut app, KeyCode::Enter);
+        app.follow("buzz://channel/x");
+        key(&mut app, KeyCode::Backspace);
+        assert!(!app.control_view);
+        assert_eq!(app.thread, Some(("a".into(), "m1".into())));
+        key(&mut app, KeyCode::Backspace);
+        assert!(app.control_view && app.on_queue());
+        // Opened with that thread on screen already: still one step back.
+        app.follow("buzz://message?channel=a&id=r1&thread=m1");
+        app.jumps.clear();
+        key(&mut app, KeyCode::Char('C'));
+        key(&mut app, KeyCode::Enter);
+        assert!(!app.control_view);
+        key(&mut app, KeyCode::Backspace);
         assert!(app.control_view && app.on_queue());
         key(&mut app, KeyCode::Esc);
         assert!(!app.control_view, "Esc on the queue closes it");
-        // Out of the thread by h: Esc is the timeline's again, not the queue.
-        key(&mut app, KeyCode::Char('C'));
-        key(&mut app, KeyCode::Enter);
-        key(&mut app, KeyCode::Char('x'));
-        key(&mut app, KeyCode::Esc);
-        key(&mut app, KeyCode::Char('h'));
-        key(&mut app, KeyCode::Esc);
-        assert!(!app.control_view, "the thread was closed by hand");
         // A note left open on the cockpit doesn't hide the queue next time.
         key(&mut app, KeyCode::Char('C'));
         app.control_queue = false;

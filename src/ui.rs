@@ -3121,7 +3121,9 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     .get(&j.channel)
                     .map(channel_label)
                     .unwrap_or_else(|| "…".into());
-                if j.thread.is_some() {
+                if j.queue {
+                    "queue".into()
+                } else if j.thread.is_some() {
                     format!("{name} thread")
                 } else {
                     name
