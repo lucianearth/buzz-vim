@@ -1024,6 +1024,8 @@ impl App {
                 reason: String::new(),
             };
             self.actions.push(Action::Ice { target: id, ice });
+            // Its row goes up to the asks: stay in the group.
+            self.queue_cursor += 1;
         }
     }
 
@@ -1037,15 +1039,27 @@ impl App {
                 self.say("not put on ice");
             }
             // The prompt stays for what is missing.
-            KeyCode::Enter => match crate::ice::parse(&d.text, crate::sync::now()) {
-                Ok(ice) => {
-                    self.mode = Mode::Normal;
-                    if let Some(target) = self.ice_on.take() {
-                        self.actions.push(Action::Ice { target, ice });
+            KeyCode::Enter => {
+                let now = crate::sync::now();
+                let id = self.ice_on.clone().unwrap_or_default();
+                let ice = crate::ice::parse(&d.text, now).and_then(|ice| {
+                    let me = &self.store.me;
+                    self.control.ice_reply(&id, &ice, me, now).map(|_| ice)
+                });
+                match ice {
+                    Ok(ice) => {
+                        self.mode = Mode::Normal;
+                        self.ice_on = None;
+                        self.actions.push(Action::Ice { target: id, ice });
+                        // The last row that waits: not onto the group under
+                        // it, where a second z takes another ask off ice.
+                        if self.queue_cursor + 1 == self.needs.len() {
+                            self.queue_cursor = self.queue_cursor.saturating_sub(1);
+                        }
                     }
+                    Err(why) => self.say(format!("not put on ice: {why}")),
                 }
-                Err(why) => self.say(format!("not put on ice: {why}")),
-            },
+            }
             KeyCode::Char('w') if ctrl => d.delete_word(),
             KeyCode::Char('u') if ctrl => d.clear(),
             KeyCode::Char('a') if ctrl => d.home(),

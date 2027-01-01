@@ -1624,6 +1624,13 @@ impl Board {
     ) -> Result<EventBuilder, String> {
         let n = self.note(id).ok_or("that ask isn't loaded")?;
         self.can_ice(n, me)?;
+        // Later than that the ask is past what [`fetch`] reads: it would
+        // never come back.
+        let last = n.created_at + (DAYS_BACK - 1) * 86_400;
+        if ice.until > last {
+            let day = crate::ice::day(last, now);
+            return Err(format!("{day} is the latest this ask can come back"));
+        }
         let err = |e: &dyn std::fmt::Display| e.to_string();
         let root = nostr::EventId::from_hex(id).map_err(|e| err(&e))?;
         let thread = buzz_sdk::ThreadRef {
@@ -2458,6 +2465,13 @@ mod tests {
         // A screen drawn before the ice ended is due again just after.
         assert!(!b.ice_ended(90, 699_999) && b.ice_ended(90, 700_000));
         assert!(b.ice_ended(90, 700_089) && !b.ice_ended(90, 700_090));
+        // No later than #control is read back to, or it never returns.
+        let far = Ice {
+            until: 10 + DAYS_BACK * 86_400,
+            reason: "x".into(),
+        };
+        let no = b.ice_reply(&id, &far, &op, 100).unwrap_err();
+        assert!(no.contains("is the latest"), "{no}");
         // Only an open ask, by its approver.
         let other = Keys::generate().public_key().to_hex();
         let no = b.ice_reply(&id, &ice, &other, 100).unwrap_err();

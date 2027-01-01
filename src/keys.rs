@@ -153,8 +153,7 @@ const CONTROL: Section = (
     "control (C)",
     &[
         ("⏎ l", "open row / request / topic", Help),
-        ("1-9", "react to an ask / vote", Help),
-        ("z", "ask on ice, off it", Help),
+        ("1-9 z", "react to an ask / vote, ice", Help),
         ("c", "queue / cockpit", Help),
         ("o", "a note's images", Help),
         ("r", "reload #control", Help),

@@ -129,16 +129,23 @@ fn until_in<Tz: TimeZone>(tz: &Tz, words: &[&str], now: u64) -> Result<Option<u6
         .map(|w| {
             let n = w.trim_end_matches(|c: char| c.is_ascii_alphabetic());
             let ordinal = !n.is_empty() && matches!(&w[n.len()..], "st" | "nd" | "rd" | "th");
-            if ordinal { n } else { w }
+            match *w {
+                "sept" => "sep",
+                _ if ordinal => n,
+                w => w,
+            }
         })
         .collect();
     let s = words.join(" ");
+    // chrono would read "March 2027" as March 20, year 27.
+    let year = |w: &&str| w.len() == 4 && w.parse::<u32>().is_ok();
+    let dated = words.len() == 1 || words.len() == 3 && words.last().is_some_and(year);
     let date = |s: &str| {
         ["%Y-%m-%d", "%B %d %Y", "%d %B %Y"]
             .iter()
             .find_map(|f| NaiveDate::parse_from_str(s, f).ok())
     };
-    if let Some(d) = date(&s) {
+    if let Some(d) = date(&s).filter(|_| dated) {
         return match at(d).filter(|t| *t > now) {
             Some(t) => Ok(Some(t)),
             None => Err(format!(
@@ -146,6 +153,9 @@ fn until_in<Tz: TimeZone>(tz: &Tz, words: &[&str], now: u64) -> Result<Option<u6
                 d.format("%b %-d %Y")
             )),
         };
+    }
+    if words.len() != 2 {
+        return Ok(None);
     }
     // No year: the next one (8 years cover a Feb 29).
     Ok((0..=8).find_map(|y| at(date(&format!("{s} {}", today.year() + y))?).filter(|t| *t > now)))
@@ -186,6 +196,7 @@ mod tests {
             ("Jan 8, 2028", "2028-01-08"),
             ("2027-01-08", "2027-01-08"),
             ("dec 31", "2027-12-31"),
+            ("Sept 15", "2027-09-15"),
             // Its 9:00 has gone by: next year's. A leap day finds its year.
             ("Jan 1", "2028-01-01"),
             ("feb 29", "2028-02-29"),
@@ -210,6 +221,8 @@ mod tests {
             "until",
             "on hold until ma",
             "until Jan 32",
+            "legal until March 2027",
+            "legal until Jan 8 27",
         ] {
             let got = parse_in(&tz(), s, now).unwrap();
             assert_eq!((got.reason.as_str(), got.until), (s, now + 7 * 86_400));

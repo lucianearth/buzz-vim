@@ -70,7 +70,7 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
   with one. `⏎` opens the row's thread at its message (`i` to answer); `Backspace` comes back to the
   queue. `c` flips to the cockpit and back. `z` on an ask puts it on ice: type why, `⏎`. It leaves the list, the counts
   and the tab's flag for 7 days, or until the day the reason ends with (`waiting on legal until Friday`; also
-  `tomorrow`, `Jan 8`, `2027-01-08`, `3 days`; back at 9:00 local). It stays open, under "On ice (N)" at the bottom with
+  `tomorrow`, `Jan 8`, `2027-01-08`, `3 days`; back at 9:00 local, at most 59 days after it was asked). It stays open, under "On ice (N)" at the bottom with
   its reason and day; `⏎` and the digits work there, and `z` takes it off ice at once.
 - The cockpit (`C` then `c`): the private #control channel's notes (`buzz control publish`, one per topic, day
   and source; the newest wins (asks excepted: each stays open until its own close rule closes it), a missing

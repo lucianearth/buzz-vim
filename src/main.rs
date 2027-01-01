@@ -1061,8 +1061,14 @@ mod tests {
             assert_eq!(said(&app), "not an ask: only asks go on ice");
             assert_eq!(app.mode, keys::Mode::Normal);
 
-            // All on ice: nothing waits, no tab flag from them, both listed.
+            // Icing the last row that waits leaves the cursor among those.
             app.store.channel_mut(SRC).messages.clear();
+            queue_screen(&mut app);
+            press(&mut app, "Gzops\n");
+            assert_eq!((app.queue_cursor, app.actions.len()), (0, 1));
+            app.actions.clear();
+
+            // All on ice: nothing waits, no tab flag from them, both listed.
             for id in [&merge, &aws] {
                 let ice = ice::parse("x", sync::now()).unwrap();
                 let target = id.clone();
