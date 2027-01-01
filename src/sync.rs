@@ -125,7 +125,7 @@ pub enum Msg {
         label: String,
         result: anyhow::Result<()>,
     },
-    /// A vote went out, or didn't.
+    /// A vote or an ice mark went out, or didn't.
     Voted {
         event: Box<Event>,
         label: String,
@@ -801,6 +801,7 @@ impl Sync {
                 emoji,
                 label,
             } => self.react(app, target, emoji, label),
+            Action::Ice { target, ice } => self.ice(app, target, ice),
             Action::SetSubscription { edit, label } => self.fetch_subscription(app, edit, label),
             Action::SendQuick {
                 channel,
@@ -1158,6 +1159,33 @@ impl Sync {
             }
         };
         app.say(format!("voting {label} {emoji}…"));
+        let r = self.relay.clone();
+        self.spawn(async move {
+            let result = r.publish(&ev).await;
+            Msg::Voted {
+                event: Box::new(ev),
+                label,
+                result,
+            }
+        });
+    }
+
+    /// An ask on ice or off it: on the board at once, so its row moves, and
+    /// taken back if the relay refuses ([`App::control_voted`]).
+    fn ice(&mut self, app: &mut App, target: String, ice: crate::ice::Ice) {
+        let now = now();
+        let ev = match app
+            .control
+            .ice_reply(&target, &ice, &app.store.me, now)
+            .map_err(anyhow::Error::msg)
+            .and_then(|b| self.relay.sign(b))
+        {
+            Ok(ev) => ev,
+            Err(e) => return app.say(format!("not sent: {e}")),
+        };
+        app.control.apply(&ev);
+        let label = ice.label(now);
+        app.say(format!("{label}…"));
         let r = self.relay.clone();
         self.spawn(async move {
             let result = r.publish(&ev).await;

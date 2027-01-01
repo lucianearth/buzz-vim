@@ -12,13 +12,15 @@
 //! approver is a row by its level, ahead of the rest, until its own close
 //! rule closes it (`control::Board::status`: his reaction, its author's
 //! close, or the watcher's stale sweep); no reply clears one, his own in its
-//! thread or anywhere else included. The row sits in the ask's source channel
+//! thread or anywhere else included. One on ice is in [`iced_rows`] instead
+//! until its day. The row sits in the ask's source channel
 //! (`details.channel`) and opens its source thread (`details.link`).
 
 use std::collections::HashMap;
 
 use crate::checklist::Checklists;
-use crate::control::{AskLevel, Board};
+use crate::control::{AskLevel, Board, Note};
+use crate::ice::Ice;
 use crate::model::{Message, Store};
 use crate::telemetry::Agents;
 
@@ -238,42 +240,60 @@ pub fn top_ask(rows: &[Row]) -> Option<AskLevel> {
 }
 
 /// One row per open ask on `control` that names `op` as an approver (only
-/// those can he close) and the ask manager has not hidden ([`Board::hidden`]),
-/// from its asker (the watcher raises the manager's asks for an agent): by level (hurting first), then newest first. Its
+/// those can they close), neither hidden by the ask manager
+/// ([`Board::hidden`]) nor on ice ([`Board::on_ice`]): by level (hurting
+/// first), then newest first.
+fn ask_rows(control: &Board, store: &Store, op: &str, now: u64) -> Vec<Row> {
+    control
+        .card_requests(now)
+        .into_iter()
+        .filter_map(|n| ask_row(n, store, op))
+        .collect()
+}
+
+/// The operator's asks on ice ([`Board::iced`]), the soonest back first.
+/// They wait on nobody: no flag, no count, no card color, so they are not
+/// among [`rows`].
+pub fn iced_rows(store: &Store, lists: &Checklists, control: &Board, now: u64) -> Vec<(Row, Ice)> {
+    control
+        .iced(now)
+        .into_iter()
+        .filter_map(|(n, ice)| Some((ask_row(n, store, &lists.trust.owner)?, ice.clone())))
+        .collect()
+}
+
+/// An ask's row, when it names `op` as an approver,
+/// from its asker (the watcher raises the manager's asks for an agent). Its
 /// channel is the ask's source channel and it opens the source thread
 /// ([`crate::control::Note::source_link`]; a link with no thread means its
 /// message's own); without a usable link, the source channel itself.
-fn ask_rows(control: &Board, store: &Store, op: &str) -> Vec<Row> {
-    control
-        .card_requests()
-        .into_iter()
-        .filter(|n| n.approvers.iter().any(|a| a == op))
-        .filter_map(|n| Some((n.ask_level()?, n)))
-        .map(|(level, n)| {
-            // A well-formed ask has a string `what` and `channel`.
-            let what = n.details.as_ref().ok().and_then(|d| d["what"].as_str());
-            let (message, thread) = match n.source_link().map(crate::links::target) {
-                Some(crate::links::Target::Message { id, thread, .. }) => (id, thread),
-                _ => (None, None),
-            };
-            let channel = n.ask_channel().unwrap_or_default().to_string();
-            let thread = thread.or_else(|| {
-                let id = message.as_ref()?;
-                let held = store.channels.get(&channel)?.messages.get(id);
-                Some(held.and_then(|m| m.root.clone()).unwrap_or(id.clone()))
-            });
-            Row {
-                reason: Reason::Ask(level),
-                channel,
-                who: n.asker.clone().unwrap_or_else(|| n.author.clone()),
-                text: one_line(what.unwrap_or_default()),
-                at: n.created_at,
-                message,
-                thread,
-                key: format!("ask:{}", n.id),
-            }
-        })
-        .collect()
+fn ask_row(n: &Note, store: &Store, op: &str) -> Option<Row> {
+    let level = n.ask_level()?;
+    if !n.approvers.iter().any(|a| a == op) {
+        return None;
+    }
+    // A well-formed ask has a string `what` and `channel`.
+    let what = n.details.as_ref().ok().and_then(|d| d["what"].as_str());
+    let (message, thread) = match n.source_link().map(crate::links::target) {
+        Some(crate::links::Target::Message { id, thread, .. }) => (id, thread),
+        _ => (None, None),
+    };
+    let channel = n.ask_channel().unwrap_or_default().to_string();
+    let thread = thread.or_else(|| {
+        let id = message.as_ref()?;
+        let held = store.channels.get(&channel)?.messages.get(id);
+        Some(held.and_then(|m| m.root.clone()).unwrap_or(id.clone()))
+    });
+    Some(Row {
+        reason: Reason::Ask(level),
+        channel,
+        who: n.asker.clone().unwrap_or_else(|| n.author.clone()),
+        text: one_line(what.unwrap_or_default()),
+        at: n.created_at,
+        message,
+        thread,
+        key: format!("ask:{}", n.id),
+    })
 }
 
 /// Every row: the open asks on `control` (`ask_rows`), then the rest
@@ -362,7 +382,7 @@ pub fn rows(
         }
     }
     out.sort_by(|a, b| (a.at, &a.key).cmp(&(b.at, &b.key)));
-    let mut asks = ask_rows(control, store, op);
+    let mut asks = ask_rows(control, store, op, now);
     asks.append(&mut out);
     asks
 }
@@ -1195,7 +1215,7 @@ mod tests {
         assert_eq!(got, [&forged, &shown].map(|id| format!("ask:{id}")));
         let card: Vec<&str> = w
             .control
-            .card_requests()
+            .card_requests(NOW)
             .iter()
             .map(|n| n.id.as_str())
             .collect();
@@ -1239,6 +1259,39 @@ mod tests {
             bot_hex,
             "control-asker counts on the watcher's notes only"
         );
+    }
+
+    /// On ice an ask is in no row, so it sets no flag and no card color; it
+    /// is in the iced group till its time, then a row again, nothing read.
+    #[test]
+    fn an_iced_ask_is_no_row_until_its_time() {
+        let mut w = World::new();
+        let (op, bot, human) = (w.op.clone(), w.bot.clone(), w.human.clone());
+        let id = w.ask(&bot, "hurting", "AWS access", NOW - 600);
+        let late = w.ask(&bot, "waiting", "legal", NOW - 500);
+        let stays = w.ask(&bot, "waiting", "merge?", NOW - 400);
+        let (human_pk, soon) = (World::pk(&human), (NOW + 60).to_string());
+        let theirs = w.ask_to(&bot, &human_pk, "waiting", "not his", NOW - 300);
+        let week = (NOW + 7 * 86_400).to_string();
+        w.ctl_reply(&op, &id, "x", &["ask-ice", &soon, "ops"], NOW - 50);
+        w.ctl_reply(&op, &late, "x", &["ask-ice", &week, "legal"], NOW - 50);
+        w.ctl_reply(&human, &theirs, "x", &["ask-ice", &week, "x"], NOW - 50);
+        let r = w.rows();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].key, format!("ask:{stays}"));
+        assert_eq!(top_ask(&r), Some(AskLevel::Waiting), "not the iced hurting");
+        let iced = |now: u64| -> Vec<(String, String)> {
+            iced_rows(&w.store, &w.lists, &w.control, now)
+                .into_iter()
+                .map(|(r, i)| (r.key, i.reason))
+                .collect()
+        };
+        let want = [(&id, "ops"), (&late, "legal")].map(|(i, y)| (format!("ask:{i}"), y.into()));
+        assert_eq!(iced(NOW), want);
+        assert_eq!(iced(NOW + 60), want[1..]);
+        let op = World::pk(&w.op);
+        let back = ask_rows(&w.control, &w.store, &op, NOW + 60);
+        assert_eq!(back[0].key, format!("ask:{id}"));
     }
 
     /// A closed ask leaves the ask topic's days, its tile and its topic

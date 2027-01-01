@@ -68,7 +68,10 @@ Normal mode shows the common keys in the footer. Press `?` for all of them.
   conversation asks among them, then contested lists and people's mentions and DMs), each with its channel,
   who, when, the one-liner and its thread's last 3 messages (an fyi ask is listed last and not counted); an ask shows its choices, and a digit reacts
   with one. `⏎` opens the row's thread at its message (`i` to answer); `Backspace` comes back to the
-  queue. `c` flips to the cockpit and back.
+  queue. `c` flips to the cockpit and back. `z` on an ask puts it on ice: type why, `⏎`. It leaves the list, the counts
+  and the tab's flag for 7 days, or until the day the reason ends with (`waiting on legal until Friday`; also
+  `tomorrow`, `Jan 8`, `2027-01-08`, `3 days`; back at 9:00 local). It stays open, under "On ice (N)" at the bottom with
+  its reason and day; `⏎` and the digits work there, and `z` takes it off ice at once.
 - The cockpit (`C` then `c`): the private #control channel's notes (`buzz control publish`, one per topic, day
   and source; the newest wins (asks excepted: each stays open until its own close rule closes it), a missing
   day is a gap). The overview is an ops cockpit: open requests on
@@ -132,6 +135,8 @@ metric), the newest hooks note's gauges (value, baseline, delta in its tone, 14 
 opens the topic's days, a day its note (the hooks note has its status by day, gauges, trend charts and
 tables; any other schema shows its details as JSON). Long details, like long messages in a channel, are
 shortened; tap "shortened · show all" for the whole text in a sheet. Pull down to read #control again.
+Swipe an ask left (or hold it) and pick Ice to set it aside with a reason, typed or dictated, as `z` does in the
+terminal: off the list and the badge, into "On ice" under the open requests, where the same swipe takes it off.
 
 After the app dies while open (a crash, a hang, a jetsam kill), the next launch skips restoring
 the last tab and open threads. That launch, and one after a core panic or a MetricKit report, posts a crash

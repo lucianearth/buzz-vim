@@ -17,9 +17,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use nostr::Event;
+use nostr::{Event, EventBuilder, Tag, Timestamp};
 use serde_json::{Value, json};
 
+use crate::ice::Ice;
 use crate::model::{Media, Message};
 
 /// The #control channel (created 2026-10-21); `control_channel` in config.
@@ -53,6 +54,13 @@ pub const ASK_STALE: &str = "stale";
 /// reads as shown. Hidden takes an open ask off lucian's card (the next move is not
 /// his, lucian 615ec57c); it stays open until a close ([`Board::hidden`]).
 pub const TAG_ASK_GATE: &str = "ask-gate";
+/// An ask put on ice, the mark aei's ask-watch reads too: a kind 9 reply in
+/// its thread with `[TAG_ASK_ICE, "<until, unix seconds>", "<reason>"]`,
+/// until "0" taking it off. Only an approver's (lucian's) or the watcher's
+/// counts; the newest (by created_at, then id) wins. It is on ice while
+/// until is ahead of now: off lucian's card like a hidden one, still open,
+/// and back by itself ([`Board::on_ice`]).
+pub const TAG_ASK_ICE: &str = "ask-ice";
 /// The ask manager raises a sent request's ask with the watcher key for its
 /// asker: `[TAG_ASK_ASKER, <pubkey>]`, believed on the watcher's notes only.
 pub const TAG_ASK_ASKER: &str = "control-asker";
@@ -358,6 +366,9 @@ struct Reply {
     /// The watcher's card mark ([`TAG_ASK_GATE`], its first with a value):
     /// Some(false) hidden, Some(true) any other value (shown).
     card: Option<bool>,
+    /// Its [`TAG_ASK_ICE`] mark (the first with a readable time), whoever
+    /// signed it: who may is the ask's to say ([`Board::ice_mark`]).
+    ice: Option<Ice>,
 }
 
 /// A request's status now.
@@ -439,6 +450,12 @@ impl Board {
                         } else {
                             None
                         },
+                        ice: tag_rows(ev, TAG_ASK_ICE).find_map(|s| {
+                            Some(Ice {
+                                until: s.get(1)?.parse().ok()?,
+                                reason: s.get(2).cloned().unwrap_or_default(),
+                            })
+                        }),
                     });
                     return true;
                 }
@@ -601,15 +618,22 @@ impl Board {
         out
     }
 
-    /// Take back a reaction folded in before the relay answered (a vote
-    /// sent at once), when the relay refused it or turned out not to have it.
-    pub fn forget_reaction(&mut self, ev: &Event) -> bool {
-        let Some(target) = reacted_to(ev) else {
-            return false;
-        };
-        self.reactions
-            .get_mut(target)
-            .is_some_and(|m| m.remove(&ev.id.to_hex()).is_some())
+    /// Take back a reaction or reply folded in before the relay answered (a
+    /// vote or an ice mark sent at once), when the relay refused it or
+    /// turned out not to have it.
+    pub fn forget(&mut self, ev: &Event) -> bool {
+        let id = ev.id.to_hex();
+        if ev.kind.as_u16() == 9 {
+            let Some(list) = reply_root(ev).and_then(|r| self.replies.get_mut(&r)) else {
+                return false;
+            };
+            let had = list.len();
+            list.retain(|r| r.id != id);
+            return list.len() < had;
+        }
+        reacted_to(ev)
+            .and_then(|t| self.reactions.get_mut(t))
+            .is_some_and(|m| m.remove(&id).is_some())
     }
 
     pub fn reply_count(&self, note: &Note) -> usize {
@@ -815,9 +839,12 @@ pub async fn fetch(
     Ok((evs, ids))
 }
 
-/// Whether `evs`, as read from the relay, have the reaction `ev`: that
-/// person's emoji on that target.
-pub fn has_reaction(evs: &[Event], ev: &Event) -> bool {
+/// Whether `evs`, as read from the relay, have what was sent: that reply
+/// (an ice mark), or that person's emoji on that target.
+pub fn has_sent(evs: &[Event], ev: &Event) -> bool {
+    if ev.kind.as_u16() == 9 {
+        return evs.iter().any(|e| e.id == ev.id);
+    }
     let same = |e: &Event| (e.kind, e.pubkey, normalize_reaction(&e.content));
     evs.iter()
         .any(|e| same(e) == same(ev) && reacted_to(e) == reacted_to(ev))
@@ -1501,13 +1528,14 @@ impl Board {
     }
 
     /// The open requests on lucian's card: open ([`Board::open_requests`])
-    /// and not hidden by the ask manager ([`Board::hidden`]). By level
+    /// and neither hidden by the ask manager ([`Board::hidden`]) nor on ice
+    /// at `now` ([`Board::on_ice`]). By level
     /// (hurting first, fyi last; a request that is no ask counts as
     /// waiting), then newest first. The Control strips and the Needs rows
     /// read these.
-    pub fn card_requests(&self) -> Vec<&Note> {
+    pub fn card_requests(&self, now: u64) -> Vec<&Note> {
         let mut v = self.open_requests();
-        v.retain(|n| !self.hidden(n));
+        v.retain(|n| !self.hidden(n) && self.on_ice(n, now).is_none());
         // Newest first already; the sort is stable.
         v.sort_by_key(|n| std::cmp::Reverse(n.ask_level().unwrap_or(AskLevel::Waiting)));
         v
@@ -1525,6 +1553,92 @@ impl Board {
             .filter_map(|r| Some(((r.at, &r.id), r.card?)))
             .max_by(|a, b| a.0.cmp(&b.0))
             .is_some_and(|(_, shown)| !shown)
+    }
+
+    /// The ice mark that counts on an ask: its newest by an approver or the
+    /// watcher.
+    fn ice_mark(&self, n: &Note) -> Option<(u64, &Ice)> {
+        self.replies
+            .get(&n.id)
+            .filter(|_| n.is_ask())?
+            .iter()
+            .filter(|r| {
+                n.approvers.contains(&r.by) || crate::checklist::WATCHERS.contains(&r.by.as_str())
+            })
+            .filter_map(|r| Some(((r.at, &r.id), r.ice.as_ref()?)))
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|((at, _), ice)| (at, ice))
+    }
+
+    /// An ask's ice at `now` ([`TAG_ASK_ICE`]); None when it isn't on ice.
+    pub fn on_ice(&self, n: &Note, now: u64) -> Option<&Ice> {
+        self.ice_mark(n).map(|(_, i)| i).filter(|i| i.until > now)
+    }
+
+    /// The asks on ice at `now`, the soonest back first: open and not
+    /// hidden, so each is on the card again once its ice ends.
+    pub fn iced(&self, now: u64) -> Vec<(&Note, &Ice)> {
+        let mut v: Vec<(&Note, &Ice)> = self
+            .open_requests()
+            .into_iter()
+            .filter(|n| !self.hidden(n))
+            .filter_map(|n| Some((n, self.on_ice(n, now)?)))
+            .collect();
+        v.sort_by_key(|(_, i)| i.until);
+        v
+    }
+
+    /// Whether some ice ended in the `secs` before `now`: a screen drawn
+    /// before that is due again.
+    pub fn ice_ended(&self, secs: u64, now: u64) -> bool {
+        self.replies
+            .values()
+            .flatten()
+            .filter_map(|r| r.ice.as_ref())
+            .any(|i| i.until <= now && i.until > now.saturating_sub(secs))
+    }
+
+    /// Whether `me` may put the note on ice or take it off, and why not.
+    pub fn can_ice(&self, n: &Note, me: &str) -> Result<(), String> {
+        if !n.is_ask() {
+            return Err("only asks go on ice".into());
+        }
+        if !self.is_open(n) {
+            return Err("the ask is closed".into());
+        }
+        if !n.approvers.contains(&me.to_ascii_lowercase()) {
+            return Err("only the ask's approver can put it on ice".into());
+        }
+        Ok(())
+    }
+
+    /// The reply that puts the ask on ice, or takes it off (`ice.until` 0):
+    /// dated `now`, or a second after the mark it replaces, so that two in
+    /// one second don't tie.
+    pub fn ice_reply(
+        &self,
+        id: &str,
+        ice: &Ice,
+        me: &str,
+        now: u64,
+    ) -> Result<EventBuilder, String> {
+        let n = self.note(id).ok_or("that ask isn't loaded")?;
+        self.can_ice(n, me)?;
+        let err = |e: &dyn std::fmt::Display| e.to_string();
+        let root = nostr::EventId::from_hex(id).map_err(|e| err(&e))?;
+        let thread = buzz_sdk::ThreadRef {
+            root_event_id: root,
+            parent_event_id: root,
+        };
+        let channel = uuid::Uuid::parse_str(&self.channel).map_err(|e| err(&e))?;
+        let label = ice.label(now);
+        let text = label[..1].to_uppercase() + &label[1..];
+        let tag = Tag::parse([TAG_ASK_ICE, &ice.until.to_string(), &ice.reason]);
+        let after = self.ice_mark(n).map_or(0, |(at, _)| at + 1);
+        buzz_sdk::build_message(channel, &text, Some(&thread), &[], false, &[], &[])
+            .map(|b| b.custom_created_at(Timestamp::from(now.max(after))))
+            .map_err(|e| err(&e))
+            .and_then(|b| Ok(b.tags([tag.map_err(|e| err(&e))?])))
     }
 
     /// Open ([`Board::status`]).
@@ -2219,7 +2333,7 @@ mod tests {
                 b.apply(m);
             }
             let n = b.note(&ask.id.to_hex()).unwrap().clone();
-            (b.hidden(&n), b.card_requests().len())
+            (b.hidden(&n), b.card_requests(100).len())
         };
         assert_eq!(hidden(&[&mark("hidden", 20)]), (true, 0));
         // A newer mark with a value the reader doesn't know: not hidden.
@@ -2235,6 +2349,123 @@ mod tests {
         // Not the watcher's: ignored.
         let forged = thread_reply(&keys, &ask, &[&[TAG_ASK_GATE, "shown"]], 22);
         assert_eq!(hidden(&[&mark("hidden", 20), &forged]), (true, 0));
+    }
+
+    /// Whether the ask is on ice at each time, and the card's count then.
+    fn iced_at(ask: &Event, marks: &[&Event], now: u64) -> (Option<String>, usize) {
+        let mut b = Board::new(CH);
+        b.apply(ask);
+        for m in marks {
+            b.apply(m);
+        }
+        let n = b.note(&ask.id.to_hex()).unwrap();
+        assert!(b.is_open(n), "ice closes nothing");
+        assert_eq!(b.iced(now).len() + b.card_requests(now).len(), 1);
+        let reason = b.on_ice(n, now).map(|i| i.reason.clone());
+        (reason, b.card_requests(now).len())
+    }
+
+    #[test]
+    fn an_iced_ask_is_off_the_card_until_its_time_and_the_newest_mark_wins() {
+        let (bot, lucian) = (Keys::generate(), Keys::generate());
+        let op = lucian.public_key().to_hex();
+        let ask = ask_from(&bot, &op, "taskbot", &[], 10);
+        let mark = |k: &Keys, until: &str, why: &str, at: u64| {
+            thread_reply(k, &ask, &[&[TAG_ASK_ICE, until, why]], at)
+        };
+        let on = mark(&lucian, "500", "legal", 20);
+        assert_eq!(iced_at(&ask, &[&on], 100), (Some("legal".into()), 0));
+        // It ends by itself: until is the first second back.
+        assert_eq!(iced_at(&ask, &[&on], 499).1, 0);
+        assert_eq!(iced_at(&ask, &[&on], 500), (None, 1));
+        // The newest wins, in whatever order they come; "0" takes it off.
+        let off = mark(&lucian, "0", "", 21);
+        assert_eq!(iced_at(&ask, &[&off, &on], 100), (None, 1));
+        let again = mark(&lucian, "300", "ops", 22);
+        let all = [&again, &on, &off];
+        assert_eq!(iced_at(&ask, &all, 100), (Some("ops".into()), 0));
+        assert_eq!(iced_at(&ask, &all, 400), (None, 1), "not the older 500");
+        // In one second, the higher id.
+        let (a, b) = (mark(&lucian, "500", "a", 30), mark(&lucian, "500", "b", 30));
+        let want = if a.id.to_hex() > b.id.to_hex() {
+            "a"
+        } else {
+            "b"
+        };
+        assert_eq!(iced_at(&ask, &[&a, &b], 100).0.as_deref(), Some(want));
+        // The watcher's counts; anyone else's, the asker's own too, doesn't.
+        let watcher = as_watcher(mark(&bot, "500", "said so in the thread", 20));
+        assert_eq!(iced_at(&ask, &[&watcher], 100).1, 0);
+        for k in [&bot, &Keys::generate()] {
+            assert_eq!(iced_at(&ask, &[&mark(k, "500", "x", 20)], 100), (None, 1));
+            let undo = mark(k, "0", "", 40);
+            assert_eq!(iced_at(&ask, &[&on, &undo], 100).1, 0);
+        }
+        // A time that can't be read is no mark.
+        let bad = mark(&lucian, "friday", "x", 23);
+        assert_eq!(iced_at(&ask, &[&on, &bad], 100).1, 0);
+    }
+
+    #[test]
+    fn the_ice_reply_is_the_contracts_and_can_be_taken_back() {
+        let (bot, lucian) = (Keys::generate(), Keys::generate());
+        let op = lucian.public_key().to_hex();
+        let ask = ask_from(&bot, &op, "taskbot", &[], 10);
+        let id = ask.id.to_hex();
+        let mut b = Board::new(DEFAULT_CHANNEL);
+        b.notes.insert(id.clone(), parse_note(&ask).unwrap());
+        let ice = Ice {
+            until: 700_000,
+            reason: "legal".into(),
+        };
+        let off = Ice {
+            until: 0,
+            reason: String::new(),
+        };
+        let signed = |b: &Board, ice: &Ice| {
+            let r = b.ice_reply(&id, ice, &op, 100).unwrap();
+            r.sign_with_keys(&lucian).unwrap()
+        };
+        let on = signed(&b, &ice);
+        let tags: Vec<&[String]> = on.tags.iter().map(|t| t.as_slice()).collect();
+        assert_eq!(on.kind.as_u16(), 9);
+        assert_eq!(
+            tags,
+            [
+                &["h", DEFAULT_CHANNEL][..],
+                &["e", &id, "", "reply"],
+                &["ask-ice", "700000", "legal"],
+            ]
+        );
+        assert!(on.content.starts_with("On ice until ") && on.content.ends_with(": legal"));
+        assert!(b.apply(&on));
+        assert!(b.iced(100).len() == 1 && b.card_requests(100).is_empty());
+        // Taken off in the same second: dated after it, so it wins.
+        let undo = signed(&b, &off);
+        assert_eq!(undo.created_at.as_secs(), 101);
+        assert_eq!(undo.content, "Off ice");
+        assert_eq!(
+            undo.tags.iter().last().unwrap().as_slice(),
+            ["ask-ice", "0", ""]
+        );
+        assert!(b.apply(&undo));
+        assert!(b.iced(100).is_empty() && b.card_requests(100).len() == 1);
+        // The relay refused that one: back on ice.
+        assert!(b.forget(&undo) && !b.forget(&undo));
+        assert_eq!(b.iced(100).len(), 1);
+        let read = [on];
+        assert!(has_sent(&read, &read[0]) && !has_sent(&read, &undo));
+        // A screen drawn before the ice ended is due again just after.
+        assert!(!b.ice_ended(90, 699_999) && b.ice_ended(90, 700_000));
+        assert!(b.ice_ended(90, 700_089) && !b.ice_ended(90, 700_090));
+        // Only an open ask, by its approver.
+        let other = Keys::generate().public_key().to_hex();
+        let no = b.ice_reply(&id, &ice, &other, 100).unwrap_err();
+        assert_eq!(no, "only the ask's approver can put it on ice");
+        b.apply(&ev(&lucian, 7, "👍", &[&["e", &id]], 200));
+        let no = b.ice_reply(&id, &ice, &op, 300).unwrap_err();
+        assert_eq!(no, "the ask is closed");
+        assert!(b.iced(100).is_empty(), "a reaction answers an iced ask");
     }
 
     #[test]
@@ -2795,8 +3026,8 @@ mod tests {
         let n = b.note(&id).unwrap().clone();
         assert!(b.can_vote(&n, 0, &lp).is_err());
         // Taken back (the relay refused it): the request is free again.
-        assert!(b.forget_reaction(&v));
-        assert!(!b.forget_reaction(&v));
+        assert!(b.forget(&v));
+        assert!(!b.forget(&v));
         assert!(b.can_vote(&n, 0, &lp).is_ok());
         assert!(b.votes(&n)[0].voters.is_empty());
     }

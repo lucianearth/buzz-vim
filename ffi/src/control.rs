@@ -8,6 +8,7 @@
 use std::time::{Duration, Instant};
 
 use buzz_vim_core::control::{self, Board, Gauge, Health, Note, Tone, Unit};
+use buzz_vim_core::ice::{self, Ice};
 use buzz_vim_core::relay::refused;
 use nostr::{Event, EventId};
 use serde_json::Value;
@@ -135,6 +136,9 @@ pub struct ControlRequest {
     pub actions: Vec<ControlAction>,
     /// The approvers by name; empty means anyone may vote.
     pub approvers: Vec<String>,
+    /// Why you can't put it on ice or take it off; None when you can
+    /// ([`Client::control_ice`]).
+    pub no_ice: Option<String>,
     pub at: u64,
     /// "2h", "3d".
     pub age: String,
@@ -200,12 +204,22 @@ pub struct ControlOverview {
     pub error: Option<String>,
     /// Every open request, in [`Board::card_requests`]' order.
     pub requests: Vec<ControlRequest>,
+    /// The asks on ice ([`Board::iced`]), the soonest back first: in no count.
+    pub iced: Vec<ControlIced>,
     pub tiles: Vec<ControlTile>,
     /// The newest hooks note's id, its gauges, seats and "hooks 10-21 taskbot".
     pub hooks: Option<String>,
     pub hooks_label: String,
     pub gauges: Vec<ControlGauge>,
     pub seats: Vec<ControlSeat>,
+}
+
+/// An ask on ice.
+#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+pub struct ControlIced {
+    pub request: ControlRequest,
+    /// "until Fri Jan 8 · waiting on legal".
+    pub line: String,
 }
 
 /// A row in a topic's list of days.
@@ -409,6 +423,7 @@ pub(crate) fn request(
             })
             .collect(),
         approvers: n.approvers.iter().map(|p| name(p)).collect(),
+        no_ice: board.can_ice(n, me).err(),
         at: n.created_at,
         age: age(n.created_at, now),
     }
@@ -467,9 +482,17 @@ pub(crate) fn overview(
         loaded: board.loaded,
         error: board.error.clone(),
         requests: board
-            .card_requests()
+            .card_requests(now)
             .into_iter()
             .map(|n| request(board, n, me, name, label, now))
+            .collect(),
+        iced: board
+            .iced(now)
+            .into_iter()
+            .map(|(n, i)| ControlIced {
+                request: request(board, n, me, name, label, now),
+                line: format!("until {} · {}", ice::day(i.until, now), i.reason),
+            })
             .collect(),
         tiles: board
             .tiles(today)
@@ -816,7 +839,7 @@ pub(crate) struct VoteHold {
     until: Option<Instant>,
 }
 
-/// A vote the relay gave no answer to.
+/// A vote or an ice mark the relay gave no answer to.
 pub(crate) struct UnsureVote {
     event: Event,
     label: String,
@@ -824,7 +847,22 @@ pub(crate) struct UnsureVote {
 }
 
 fn voted(label: &str, ev: &Event) -> String {
-    format!("voted {label} {}", ev.content)
+    match is_ice(ev) {
+        true => label.into(),
+        false => format!("voted {label} {}", ev.content),
+    }
+}
+
+fn not_voted(label: &str, ev: &Event, why: &str) -> String {
+    match is_ice(ev) {
+        true => format!("not sent ({label}): {why}"),
+        false => format!("vote not sent: {why}"),
+    }
+}
+
+/// An ice mark is a reply; a vote is a reaction.
+fn is_ice(ev: &Event) -> bool {
+    ev.kind.as_u16() == 9
 }
 
 impl Engine {
@@ -843,6 +881,7 @@ impl Engine {
         let rows: Vec<_> = o
             .requests
             .iter()
+            .chain(o.iced.iter().map(|i| &i.request))
             .map(|r| (r.id.clone(), votes(r)))
             .collect();
         let above = (o.loaded, o.error.clone());
@@ -858,7 +897,7 @@ impl Engine {
 
     fn open_request_count(&self) -> Option<u32> {
         (self.conn == crate::Conn::Online && self.control_fresh)
-            .then(|| self.control.card_requests().len() as u32)
+            .then(|| self.control.card_requests(now()).len() as u32)
     }
 
     /// The control channel's history and its live tail.
@@ -931,8 +970,9 @@ impl Engine {
             }
             Err(e) => {
                 if settles && let Some(v) = self.votes_unsure.last() {
+                    let what = if is_ice(&v.event) { "" } else { "your vote " };
                     self.notices.push(format!(
-                        "can't tell if your vote {} was sent: {}",
+                        "can't tell if {what}{} was sent: {}",
                         v.label, v.why
                     ));
                 }
@@ -986,8 +1026,28 @@ impl Engine {
         // or turns out not to have it ([`Engine::on_voted`]).
         self.control.apply(&ev);
         self.vote_hold.until = Some(at + VOTE_HOLD);
+        self.send_vote(ev, a.name);
+        Ok(())
+    }
+
+    /// Put an ask on ice or take it off (`ice.until` 0). On the board at
+    /// once, as a vote. What it did, in words.
+    pub(crate) fn ice(&mut self, note: &str, ice: &Ice) -> Result<String, BuzzError> {
+        let at = now();
+        let b = self
+            .control
+            .ice_reply(note, ice, &self.me(), at)
+            .map_err(BuzzError::Failed)?;
+        let ev = self.relay.sign(b)?;
+        self.control.apply(&ev);
+        let label = ice.label(at);
+        self.send_vote(ev, label.clone());
+        Ok(label)
+    }
+
+    /// Publish a vote or an ice mark; [`Engine::on_voted`] gets the answer.
+    fn send_vote(&self, ev: Event, label: String) {
         let r = self.relay.clone();
-        let label = a.name;
         self.spawn(async move {
             let result = r.publish(&ev).await;
             Msg::Voted {
@@ -996,7 +1056,6 @@ impl Engine {
                 result,
             }
         });
-        Ok(())
     }
 
     pub(crate) fn on_voted(&mut self, ev: &Event, label: String, result: anyhow::Result<()>) {
@@ -1006,8 +1065,8 @@ impl Engine {
                 self.notices.push(voted(&label, ev));
             }
             Err(e) if refused(&e) => {
-                self.control.forget_reaction(ev);
-                self.notices.push(format!("vote not sent: {e}"))
+                self.control.forget(ev);
+                self.notices.push(not_voted(&label, ev, &e.to_string()))
             }
             // No answer: the relay may have it. It stays counted until
             // #control, read again, says.
@@ -1026,11 +1085,11 @@ impl Engine {
     /// folded in: they bring back the ones it stored.
     fn settle_votes(&mut self, evs: &[Event]) {
         for v in std::mem::take(&mut self.votes_unsure) {
-            self.control.forget_reaction(&v.event);
-            self.notices.push(if control::has_reaction(evs, &v.event) {
+            self.control.forget(&v.event);
+            self.notices.push(if control::has_sent(evs, &v.event) {
                 voted(&v.label, &v.event)
             } else {
-                format!("vote not sent: {}", v.why)
+                not_voted(&v.label, &v.event, &v.why)
             });
         }
     }
@@ -1096,6 +1155,40 @@ impl Client {
             .lock()
             .unwrap()
             .vote(&note, action, Instant::now())
+    }
+
+    /// Put an ask on ice, for the reason typed ("waiting on legal until
+    /// Friday"; no day: 7 days). Returns what it did, in words; errs at once
+    /// without a reason, or when you can't. How the send went comes as a
+    /// notice, as a vote's.
+    pub fn control_ice(&self, note: String, text: String) -> Result<String, BuzzError> {
+        let ice = ice::parse(&text, now()).map_err(BuzzError::Failed)?;
+        self.engine.lock().unwrap().ice(&note, &ice)
+    }
+
+    /// Take an ask off ice.
+    pub fn control_unice(&self, note: String) -> Result<String, BuzzError> {
+        let off = Ice {
+            until: 0,
+            reason: String::new(),
+        };
+        self.engine.lock().unwrap().ice(&note, &off)
+    }
+
+    /// The ice sheet's line while `text` is typed: when the ask comes back,
+    /// or what is missing.
+    pub fn control_ice_hint(&self, text: String) -> String {
+        let at = now();
+        match ice::parse(&text, at) {
+            Ok(i) => format!("comes back {}", ice::day(i.until, at)),
+            Err(_) if text.trim().is_empty() => {
+                format!(
+                    "comes back in {} days, or end with \"until Friday\"",
+                    ice::DAYS
+                )
+            }
+            Err(why) => why,
+        }
     }
 }
 
@@ -1917,6 +2010,56 @@ mod tests {
         let (open, badge) = open_now(&mut e);
         assert!(open.contains(&id) && open.len() == 2 && badge == Some(2));
         assert_eq!(e.notices, ["vote not sent: relay rejected event: blocked"]);
+    }
+
+    /// Ice as the terminal's: off the list and the badge at the tap, in the
+    /// iced group with its reason, off it again; back if the relay refuses.
+    #[test]
+    fn ice_takes_an_ask_off_the_list_and_the_badge() {
+        let _g = crate::RT.enter();
+        let (mut e, me) = (crate::tests::engine(), Keys::generate());
+        // No relay there: the answers are given below.
+        e.relay = buzz_vim_core::relay::Relay::new("ws://127.0.0.1:1", me.clone(), None).unwrap();
+        e.store.me = me.public_key().to_hex();
+        e.conn = crate::Conn::Online;
+        let op = e.me();
+        let d = json!({"level": "waiting", "what": "AWS", "do": "d", "cost": "c",
+            "channel": "2130646b-d6c8-4ec3-93e3-36f77bee1a37", "link": "l"});
+        let tags = [vec![TAG_ACTION, "yes", "👍"], vec![TAG_APPROVER, &op]];
+        let bot = Keys::generate();
+        let ask = note_ev(&bot, "ask", "ask/1", TODAY, "t", now() - 100, &d, &tags);
+        let id = ask.id.to_hex();
+        let note = note_ev(&bot, "x", "x/1", TODAY, "t", now(), &json!({}), &[]);
+        e.on_control(CH.into(), Ok((vec![ask, note.clone()], vec![])));
+        let seen = |e: &mut Engine| {
+            let o = e.control_screen(Instant::now());
+            let iced: Vec<String> = o.iced.into_iter().map(|i| i.line).collect();
+            (o.requests.len(), iced, e.open_request_count())
+        };
+        assert_eq!(seen(&mut e), (1, vec![], Some(1)));
+        let ice = ice::parse("legal", now()).unwrap();
+        assert!(e.ice(&note.id.to_hex(), &ice).is_err(), "not an ask");
+        let said = e.ice(&id, &ice).unwrap();
+        let day = ice::day(ice.until, now());
+        assert_eq!(said, format!("on ice until {day}: legal"));
+        let line = vec![format!("until {day} · legal")];
+        assert_eq!(seen(&mut e), (0, line.clone(), Some(0)));
+        // Off again; refused: back on ice, and it says why.
+        let off = Ice {
+            until: 0,
+            reason: String::new(),
+        };
+        let b = e.control.ice_reply(&id, &off, &op, now()).unwrap();
+        let ev = e.relay.sign(b).unwrap();
+        e.control.apply(&ev);
+        assert_eq!(seen(&mut e), (1, vec![], Some(1)));
+        let no = buzz_vim_core::relay::Refused("blocked".into());
+        e.on_voted(&ev, "off ice".into(), Err(no.into()));
+        assert_eq!(seen(&mut e), (0, line, Some(0)));
+        assert_eq!(e.notices, ["not sent (off ice): blocked"]);
+        e.on_voted(&ev, "off ice".into(), Ok(()));
+        assert_eq!(seen(&mut e).0, 1);
+        assert_eq!(e.notices[1], "off ice");
     }
 
     /// A vote closes an ask and the next one's buttons slide under the

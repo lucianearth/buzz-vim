@@ -11,6 +11,7 @@ pub mod chanmode;
 pub mod checklist;
 pub mod control;
 pub mod draft;
+pub mod ice;
 pub mod links;
 pub mod live;
 pub mod log;

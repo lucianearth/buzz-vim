@@ -551,7 +551,7 @@ enum Msg {
         channel: String,
         result: anyhow::Result<(Vec<Event>, Vec<String>)>,
     },
-    /// A vote on a control request went out, or didn't.
+    /// A vote on a control request (or an ice mark) went out, or didn't.
     Voted {
         event: Box<Event>,
         label: String,
@@ -1585,8 +1585,10 @@ async fn run(
                 }
             }
             _ = heartbeat.tick() => {
-                engine.lock().unwrap().heartbeat();
-                changed = false;
+                let e = engine.lock().unwrap();
+                e.heartbeat();
+                // An ask whose ice ended since the last beat is open again.
+                changed = e.control.ice_ended(90, now());
             }
             _ = channels_poll.tick() => {
                 engine.lock().unwrap().load_channels();
